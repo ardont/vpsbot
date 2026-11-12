@@ -106,7 +106,7 @@ func main() {
 	server := &http.Server{
 		Addr:         "127.0.0.1:" + port,
 		Handler:      mux,
-		ReadTimeout:  60 * time.Second,
+		ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second,
 		WriteTimeout: 0, // 0 allows long-running streaming NDJSON without premature EOF
 	}
 
@@ -223,17 +223,46 @@ func handleAsk(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-var (
-	csrfRe = regexp.MustCompile(`--csrf_token[=\s]+([a-f0-9\-]+)`)
-	portRe = regexp.MustCompile(`--hub-port[=\s]+(\d+)`)
-)
-
 func discoverHub() (string, string) {
+	// Primary: read daemon JSON files written by AGY hub process
+	daemonDir := "/root/.gemini/antigravity/daemon"
+	entries, derr := os.ReadDir(daemonDir)
+	if derr == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(daemonDir, e.Name()))
+			if err != nil {
+				continue
+			}
+			var info struct {
+				PID      int    `json:"pid"`
+				HTTPPort int    `json:"httpPort"`
+				CSRF     string `json:"csrfToken"`
+			}
+			if err := json.Unmarshal(data, &info); err != nil || info.HTTPPort == 0 || info.CSRF == "" {
+				continue
+			}
+			// Verify the process is alive
+			if info.PID > 0 {
+				if err := syscall.Kill(info.PID, 0); err != nil {
+					// PID dead - clean up stale daemon file
+					_ = os.Remove(filepath.Join(daemonDir, e.Name()))
+					continue
+				}
+			}
+			return fmt.Sprintf("127.0.0.1:%d", info.HTTPPort), info.CSRF
+		}
+	}
+
+	// Fallback: scan ps for legacy agy hub processes with --hub-port flag
+	csrfRe := regexp.MustCompile(`--csrf_token[\s=]+([a-f0-9\-]+)`)
+	portRe := regexp.MustCompile(`--hub-port[\s=]+(\d+)`)
 	out, err := exec.Command("ps", "-eo", "pid,command").Output()
 	if err != nil {
 		return "", ""
 	}
-
 	var port, token string
 	lines := strings.Split(string(out), "\n")
 	for _, l := range lines {
@@ -246,7 +275,6 @@ func discoverHub() (string, string) {
 				curPort = m[1]
 			}
 			if curPort != "" && curToken != "" {
-				// Prioritize the IDE session hub which includes --add-dir
 				if strings.Contains(l, "--add-dir") {
 					return "127.0.0.1:" + curPort, curToken
 				}
@@ -255,11 +283,9 @@ func discoverHub() (string, string) {
 			}
 		}
 	}
-
 	if port == "" || token == "" {
 		return "", ""
 	}
-
 	return "127.0.0.1:" + port, token
 }
 
