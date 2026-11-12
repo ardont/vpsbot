@@ -23,6 +23,7 @@ import (
 	"vpsbot/internal/cgroups"
 	"vpsbot/internal/config"
 	"vpsbot/internal/formatter"
+	"vpsbot/internal/projects"
 	"vpsbot/internal/sysinfo"
 )
 
@@ -34,6 +35,7 @@ type Bot struct {
 	sys          *sysinfo.SysInfo
 	cg           *cgroups.Manager
 	aiCli        *antigravity.Client
+	projMgr      *projects.Manager
 	sessions     map[int64]string
 	sessionsFile string
 	sessMu       sync.RWMutex
@@ -48,6 +50,7 @@ func New(
 	sys *sysinfo.SysInfo,
 	cg *cgroups.Manager,
 	aiCli *antigravity.Client,
+	projMgr *projects.Manager,
 ) *Bot {
 	b := &Bot{
 		api:          api,
@@ -56,6 +59,7 @@ func New(
 		sys:          sys,
 		cg:           cg,
 		aiCli:        aiCli,
+		projMgr:      projMgr,
 		sessions:     make(map[int64]string),
 		sessionsFile: "/opt/superbot/sessions.json",
 	}
@@ -232,6 +236,9 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 
 	// 3. Handle Persistent Bottom Keyboard Buttons
 	switch strings.TrimSpace(text) {
+	case "📂 Проекты", "проекты", "проект":
+		b.showProjectsMenu(msg.Chat.ID, 0, userID)
+		return
 	case "📬 Почта":
 		b.replyMail(msg.Chat.ID)
 		return
@@ -263,8 +270,14 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		b.replyLogsMenu(msg.Chat.ID)
 		return
 	case "🔄 Новый диалог", "🔄 Новый диалог ИИ", "🔄 Сброс контекста":
-		b.setSession(userID, "")
-		b.sendText(msg.Chat.ID, "🔄 <b>Контекст очищен!</b>\nНачат новый диалог с Antigravity. Задайте любой вопрос или отправьте файл.")
+		activeProj := b.projMgr.GetUserActiveProject(userID)
+		if activeProj != nil {
+			_ = b.projMgr.ResetProjectConversation(activeProj.Name)
+			b.sendText(msg.Chat.ID, fmt.Sprintf("🔄 <b>Память проекта '%s' очищена!</b>\nНачат новый диалог в контексте этого проекта.", html.EscapeString(activeProj.Name)))
+		} else {
+			b.setSession(userID, "")
+			b.sendText(msg.Chat.ID, "🔄 <b>Контекст очищен!</b>\nНачат новый диалог с Antigravity. Задайте любой вопрос или отправьте файл.")
+		}
 		return
 	case "⚙️ Меню", "⚙️ Все функции":
 		b.sendMainMenu(msg.Chat.ID, "⚙️ <b>Главное меню SuperBot:</b>\nВыберите действие или категорию:")
@@ -343,9 +356,68 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 				b.replyMode(msg.Chat.ID, 0, cgroups.ModeBalanced)
 			}
 
+		case "/projects", "/project", "/p":
+			b.showProjectsMenu(msg.Chat.ID, 0, userID)
+
+		case "/newproject", "/createproject":
+			if len(args) == 0 {
+				b.sendText(msg.Chat.ID, "Использование: <code>/newproject &lt;имя&gt; [описание]</code>\nНапример: <code>/newproject Parser Парсер цен</code>")
+				return
+			}
+			pName := args[0]
+			pDesc := ""
+			if len(args) > 1 {
+				pDesc = strings.Join(args[1:], " ")
+			}
+			proj, err := b.projMgr.CreateProject(pName, pDesc)
+			if err != nil {
+				b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка создания проекта: %s", html.EscapeString(err.Error())))
+				return
+			}
+			_ = b.projMgr.SetUserActiveProject(userID, proj.Name)
+			b.sendText(msg.Chat.ID, fmt.Sprintf("🎉 <b>Проект '%s' успешно создан!</b>\nОн автоматически выбран как активный.", html.EscapeString(proj.Name)))
+			b.showProjectDashboard(msg.Chat.ID, 0, userID, proj.Name)
+
+		case "/run":
+			activeProj := b.projMgr.GetUserActiveProject(userID)
+			if activeProj == nil {
+				b.sendText(msg.Chat.ID, "⚠️ Сначала выберите активный проект в <code>/projects</code>, чтобы запускать скрипты.")
+				return
+			}
+			if len(args) == 0 {
+				b.showProjectScripts(msg.Chat.ID, 0, activeProj.Name)
+				return
+			}
+			b.handleRunScript(msg.Chat.ID, userID, activeProj.Name, args[0], false)
+
+		case "/cron":
+			activeProj := b.projMgr.GetUserActiveProject(userID)
+			if activeProj == nil {
+				b.sendText(msg.Chat.ID, "⚠️ Сначала выберите активный проект в <code>/projects</code>, чтобы управлять расписанием.")
+				return
+			}
+			if len(args) < 6 {
+				b.sendText(msg.Chat.ID, "Использование: <code>/cron &lt;min&gt; &lt;hour&gt; &lt;dom&gt; &lt;month&gt; &lt;dow&gt; &lt;команда&gt;</code>\nНапример: <code>/cron 0 */2 * * * check.py</code>")
+				return
+			}
+			cronExpr := strings.Join(args[0:5], " ")
+			cmdStr := strings.Join(args[5:], " ")
+			job, err := b.projMgr.AddSchedule(activeProj.Name, cronExpr, cmdStr, "Ручная задача", "script")
+			if err != nil {
+				b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка расписания: %s", html.EscapeString(err.Error())))
+				return
+			}
+			b.sendText(msg.Chat.ID, fmt.Sprintf("✅ <b>Задача по расписанию добавлена!</b>\nПроект: <code>%s</code>\nРасписание: <code>%s</code>\nКоманда: <code>%s</code>", html.EscapeString(activeProj.Name), html.EscapeString(job.CronExpr), html.EscapeString(job.Command)))
+
 		case "/new", "/reset":
-			b.setSession(userID, "")
-			b.sendText(msg.Chat.ID, "🔄 <b>Контекст очищен!</b>\nНачат новый диалог с Antigravity. Задайте любой вопрос.")
+			activeProj := b.projMgr.GetUserActiveProject(userID)
+			if activeProj != nil {
+				_ = b.projMgr.ResetProjectConversation(activeProj.Name)
+				b.sendText(msg.Chat.ID, fmt.Sprintf("🔄 <b>Память проекта '%s' очищена!</b>\nНачат новый диалог в контексте этого проекта.", html.EscapeString(activeProj.Name)))
+			} else {
+				b.setSession(userID, "")
+				b.sendText(msg.Chat.ID, "🔄 <b>Контекст очищен!</b>\nНачат новый диалог с Antigravity. Задайте любой вопрос.")
+			}
 
 		case "/ls", "/files":
 			targetPath := "/root"
@@ -470,7 +542,13 @@ func (b *Bot) handleIncomingPhoto(msg *IncomingMessage) {
 	statusMsg, _ := b.api.Send(tgbotapi.NewMessage(msg.Chat.ID, "📸 <i>Загружаю фото и провожу OCR анализ...</i>"))
 
 	timestamp := time.Now().Unix()
-	localPath := fmt.Sprintf("/tmp/user_upload_%d.jpg", timestamp)
+	activeProj := b.projMgr.GetUserActiveProject(msg.From.ID)
+	var localPath string
+	if activeProj != nil {
+		localPath = filepath.Join(activeProj.Path, fmt.Sprintf("photo_%d.jpg", timestamp))
+	} else {
+		localPath = fmt.Sprintf("/tmp/user_upload_%d.jpg", timestamp)
+	}
 
 	if err := b.downloadTelegramFile(largest.FileID, localPath); err != nil {
 		if statusMsg.MessageID > 0 {
@@ -494,7 +572,11 @@ func (b *Bot) handleIncomingPhoto(msg *IncomingMessage) {
 		prompt.WriteString(replyCtx)
 		prompt.WriteString("\n\n")
 	}
-	prompt.WriteString(fmt.Sprintf("Пользователь прислал изображение (сохранено на сервере в '%s').\n", localPath))
+	if activeProj != nil {
+		prompt.WriteString(fmt.Sprintf("Пользователь загрузил изображение в проект '%s' (сохранено в '%s').\n", activeProj.Name, localPath))
+	} else {
+		prompt.WriteString(fmt.Sprintf("Пользователь прислал изображение (сохранено на сервере в '%s').\n", localPath))
+	}
 	if ocrText != "" {
 		prompt.WriteString(fmt.Sprintf("Распознанный текст на изображении (Tesseract OCR):\n\"\"\"\n%s\n\"\"\"\n\n", ocrText))
 	}
@@ -518,7 +600,13 @@ func (b *Bot) handleIncomingDocument(msg *IncomingMessage) {
 	statusMsg, _ := b.api.Send(tgbotapi.NewMessage(msg.Chat.ID, fmt.Sprintf("📄 <i>Загружаю файл '%s'...</i>", html.EscapeString(fileName))))
 
 	timestamp := time.Now().Unix()
-	localPath := fmt.Sprintf("/tmp/user_doc_%d_%s", timestamp, filepath.Base(fileName))
+	activeProj := b.projMgr.GetUserActiveProject(msg.From.ID)
+	var localPath string
+	if activeProj != nil {
+		localPath = filepath.Join(activeProj.Path, filepath.Base(fileName))
+	} else {
+		localPath = fmt.Sprintf("/tmp/user_doc_%d_%s", timestamp, filepath.Base(fileName))
+	}
 
 	if err := b.downloadTelegramFile(doc.FileID, localPath); err != nil {
 		if statusMsg.MessageID > 0 {
@@ -538,7 +626,11 @@ func (b *Bot) handleIncomingDocument(msg *IncomingMessage) {
 		prompt.WriteString(replyCtx)
 		prompt.WriteString("\n\n")
 	}
-	prompt.WriteString(fmt.Sprintf("Пользователь отправил файл '%s' (сохранен на сервере в '%s').\nВопрос / задание пользователя: %s", fileName, localPath, caption))
+	if activeProj != nil {
+		prompt.WriteString(fmt.Sprintf("Пользователь отправил файл '%s' в проект '%s' (сохранен в '%s').\nВопрос / задание пользователя: %s", fileName, activeProj.Name, localPath, caption))
+	} else {
+		prompt.WriteString(fmt.Sprintf("Пользователь отправил файл '%s' (сохранен на сервере в '%s').\nВопрос / задание пользователя: %s", fileName, localPath, caption))
+	}
 
 	if statusMsg.MessageID > 0 {
 		_, _ = b.api.Request(tgbotapi.NewDeleteMessage(msg.Chat.ID, statusMsg.MessageID))
@@ -603,6 +695,128 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 	if strings.HasPrefix(data, "ai_opt:") {
 		selectedOpt := strings.TrimPrefix(data, "ai_opt:")
 		b.handleAIQuery(chatID, userID, selectedOpt, 0)
+		return
+	}
+
+	// Projects callbacks
+	if data == "menu_projects" {
+		b.showProjectsMenu(chatID, msgID, userID)
+		return
+	}
+	if data == "proj_prompt_create" {
+		b.sendText(chatID, "📝 <b>Создание нового проекта:</b>\nОтправьте команду:\n<code>/newproject &lt;имя_проекта&gt; [описание]</code>\n\n<i>Пример:</i> <code>/newproject Parser Парсер цен</code>")
+		return
+	}
+	if data == "proj_exit" {
+		_ = b.projMgr.SetUserActiveProject(userID, "")
+		answerCb("Вы переключились в общий режим", false)
+		b.showProjectsMenu(chatID, msgID, userID)
+		return
+	}
+	if strings.HasPrefix(data, "proj_open:") {
+		pName := strings.TrimPrefix(data, "proj_open:")
+		b.showProjectDashboard(chatID, msgID, userID, pName)
+		return
+	}
+	if strings.HasPrefix(data, "proj_select:") {
+		pName := strings.TrimPrefix(data, "proj_select:")
+		if err := b.projMgr.SetUserActiveProject(userID, pName); err != nil {
+			answerCb("Ошибка: "+err.Error(), true)
+			return
+		}
+		answerCb("Проект "+pName+" выбран!", false)
+		b.showProjectDashboard(chatID, msgID, userID, pName)
+		return
+	}
+	if strings.HasPrefix(data, "proj_files:") {
+		pName := strings.TrimPrefix(data, "proj_files:")
+		b.showProjectFiles(chatID, msgID, pName)
+		return
+	}
+	if strings.HasPrefix(data, "proj_scripts:") {
+		pName := strings.TrimPrefix(data, "proj_scripts:")
+		b.showProjectScripts(chatID, msgID, pName)
+		return
+	}
+	if strings.HasPrefix(data, "proj_cron:") {
+		pName := strings.TrimPrefix(data, "proj_cron:")
+		b.showProjectSchedules(chatID, msgID, pName)
+		return
+	}
+	if strings.HasPrefix(data, "proj_cron_toggle:") {
+		parts := strings.Split(strings.TrimPrefix(data, "proj_cron_toggle:"), ":")
+		if len(parts) == 2 {
+			enabled, err := b.projMgr.ToggleSchedule(parts[0], parts[1])
+			if err != nil {
+				answerCb("Ошибка: "+err.Error(), true)
+				return
+			}
+			if enabled {
+				answerCb("Задача включена", false)
+			} else {
+				answerCb("Задача отключена", false)
+			}
+			b.showProjectSchedules(chatID, msgID, parts[0])
+		}
+		return
+	}
+	if strings.HasPrefix(data, "proj_cron_del:") {
+		parts := strings.Split(strings.TrimPrefix(data, "proj_cron_del:"), ":")
+		if len(parts) == 2 {
+			if err := b.projMgr.DeleteSchedule(parts[0], parts[1]); err != nil {
+				answerCb("Ошибка: "+err.Error(), true)
+				return
+			}
+			answerCb("Задача удалена", false)
+			b.showProjectSchedules(chatID, msgID, parts[0])
+		}
+		return
+	}
+	if strings.HasPrefix(data, "proj_run:") {
+		parts := strings.Split(strings.TrimPrefix(data, "proj_run:"), ":")
+		if len(parts) == 2 {
+			b.handleRunScript(chatID, userID, parts[0], parts[1], false)
+		}
+		return
+	}
+	if strings.HasPrefix(data, "proj_run_force:") {
+		parts := strings.Split(strings.TrimPrefix(data, "proj_run_force:"), ":")
+		if len(parts) == 2 {
+			b.handleRunScript(chatID, userID, parts[0], parts[1], true)
+		}
+		return
+	}
+	if strings.HasPrefix(data, "proj_zip:") {
+		pName := strings.TrimPrefix(data, "proj_zip:")
+		b.handleZipProject(chatID, pName)
+		return
+	}
+	if strings.HasPrefix(data, "proj_reset_ai:") {
+		pName := strings.TrimPrefix(data, "proj_reset_ai:")
+		_ = b.projMgr.ResetProjectConversation(pName)
+		answerCb("Память проекта "+pName+" очищена!", false)
+		b.showProjectDashboard(chatID, msgID, userID, pName)
+		return
+	}
+	if strings.HasPrefix(data, "proj_del_ask:") {
+		pName := strings.TrimPrefix(data, "proj_del_ask:")
+		markup := tgbotapi.NewInlineKeyboardMarkup(
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("🗑 Да, удалить проект", "proj_del_confirm:"+pName),
+				tgbotapi.NewInlineKeyboardButtonData("❌ Отмена", "proj_open:"+pName),
+			),
+		)
+		b.editOrSendMenuWithMarkup(chatID, msgID, fmt.Sprintf("⚠️ <b>Удаление проекта %s</b>\n\nВы уверены, что хотите удалить этот проект из списка бота?", html.EscapeString(pName)), markup)
+		return
+	}
+	if strings.HasPrefix(data, "proj_del_confirm:") {
+		pName := strings.TrimPrefix(data, "proj_del_confirm:")
+		if err := b.projMgr.DeleteProject(pName, false); err != nil {
+			answerCb("Ошибка удаления: "+err.Error(), true)
+			return
+		}
+		answerCb("Проект "+pName+" удален!", false)
+		b.showProjectsMenu(chatID, msgID, userID)
 		return
 	}
 
@@ -914,11 +1128,12 @@ func (b *Bot) getMainMenuMarkup() tgbotapi.InlineKeyboardMarkup {
 
 	return tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("📂 Проекты", "menu_projects"),
 			tgbotapi.NewInlineKeyboardButtonData("📬 Почта", "act_mail"),
 			tgbotapi.NewInlineKeyboardButtonData("📊 Статус", "act_status"),
-			tgbotapi.NewInlineKeyboardButtonData("🌐 Сервисы", "menu_services"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🌐 Сервисы", "menu_services"),
 			tgbotapi.NewInlineKeyboardButtonData("🧹 Очистить RAM", "act_drop_caches"),
 			tgbotapi.NewInlineKeyboardButtonData("🔄 Рестарт VPN", "act_restart_vpn"),
 		),
@@ -936,14 +1151,14 @@ func (b *Bot) getMainMenuMarkup() tgbotapi.InlineKeyboardMarkup {
 func (b *Bot) getPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
 	keyboard := tgbotapi.NewReplyKeyboard(
 		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("📂 Проекты"),
 			tgbotapi.NewKeyboardButton("📬 Почта"),
 			tgbotapi.NewKeyboardButton("📊 Статус"),
-			tgbotapi.NewKeyboardButton("⚡ Приоритеты"),
 		),
 		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("⚡ Приоритеты"),
 			tgbotapi.NewKeyboardButton("🛡 Защита"),
-			tgbotapi.NewKeyboardButton("🌐 Сеть & VPN"),
-			tgbotapi.NewKeyboardButton("📦 Бэкап"),
+			tgbotapi.NewKeyboardButton("🌐 Сервисы"),
 		),
 		tgbotapi.NewKeyboardButtonRow(
 			tgbotapi.NewKeyboardButton("🧹 Очистить RAM"),
@@ -1702,6 +1917,12 @@ func (b *Bot) replyHelp(chatID, userID int64) {
 	sb.WriteString("• /send &lt;путь&gt; — Скачать файл или ZIP папки в Telegram\n")
 	sb.WriteString("• /new — Сбросить контекст диалога с ИИ\n\n")
 
+	sb.WriteString("<b>📂 Управление проектами:</b>\n")
+	sb.WriteString("• /projects — Список проектов и панель управления\n")
+	sb.WriteString("• /newproject &lt;имя&gt; [описание] — Создать новый проект\n")
+	sb.WriteString("• /run &lt;скрипт&gt; — Запуск скрипта внутри активного проекта\n")
+	sb.WriteString("• /cron &lt;расписание&gt; &lt;команда&gt; — Добавить задачу по расписанию\n\n")
+
 	if isAdmin {
 		sb.WriteString("<b>👑 Команды администратора:</b>\n")
 		sb.WriteString("• /vpn_restart — Перезапуск x-ui и xray\n")
@@ -1855,8 +2076,20 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 		_, _ = b.api.Send(edit)
 	}
 
-	activeConvID := b.getSession(userID)
-	resp, err := b.aiCli.AskStream(ctx, prompt, activeConvID, false, onProgress)
+	activeProj := b.projMgr.GetUserActiveProject(userID)
+	var activeConvID string
+	var finalPrompt string
+
+	if activeProj != nil {
+		activeConvID = activeProj.ConversationID
+		finalPrompt = fmt.Sprintf("Контекст проекта: %s. Рабочая директория: %s.\n\n%s",
+			activeProj.Name, activeProj.Path, prompt)
+	} else {
+		activeConvID = b.getSession(userID)
+		finalPrompt = prompt
+	}
+
+	resp, err := b.aiCli.AskStream(ctx, finalPrompt, activeConvID, false, onProgress)
 	if err != nil {
 		// Do not reset session automatically so user does not lose their context
 		errMsg := fmt.Sprintf("⚠️ <b>Antigravity Bridge:</b>\n%s\n\n<i>Контекст диалога сохранен. Для сброса используйте /reset или кнопку «🔄 Новый диалог».</i>", html.EscapeString(err.Error()))
@@ -1871,7 +2104,11 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 	}
 
 	if resp.ConversationID != "" {
-		b.setSession(userID, resp.ConversationID)
+		if activeProj != nil {
+			_ = b.projMgr.SetProjectConversationID(activeProj.Name, resp.ConversationID)
+		} else {
+			b.setSession(userID, resp.ConversationID)
+		}
 	}
 
 	rawReply := resp.Text
@@ -1881,6 +2118,15 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 
 	// Format reply: Convert Markdown to clean Telegram HTML & extract server files
 	formatted := formatter.ConvertMarkdownToTelegramHTML(rawReply)
+
+	// Add active project or global mode indicator at the top
+	var projectBadge string
+	if activeProj != nil {
+		projectBadge = fmt.Sprintf("📂 <b>[Проект: %s]</b>\n\n", html.EscapeString(activeProj.Name))
+	} else {
+		projectBadge = "🌐 <b>[Общий режим]</b>\n\n"
+	}
+	formatted.HTMLText = projectBadge + formatted.HTMLText
 
 	// If verbose mode is enabled, include executed steps and tool outputs
 	if b.isVerboseMode(userID) && len(resp.Steps) > 0 {

@@ -19,6 +19,8 @@ type Config struct {
 	AIServiceName     string
 	AllowedBasePath   string
 	UsersDBPath       string
+	ProjectsDir       string
+	ProjectsDBPath    string
 }
 
 // Load loads settings from .env and environment variables.
@@ -74,6 +76,16 @@ func Load() (*Config, error) {
 		usersDB = "/opt/superbot/users.json"
 	}
 
+	projectsDir := strings.TrimSpace(os.Getenv("PROJECTS_DIR"))
+	if projectsDir == "" {
+		projectsDir = "/root/projects"
+	}
+
+	projectsDB := strings.TrimSpace(os.Getenv("PROJECTS_DB_PATH"))
+	if projectsDB == "" {
+		projectsDB = "/opt/superbot/projects.json"
+	}
+
 	return &Config{
 		TelegramBotToken:  token,
 		TelegramAdminID:   adminID,
@@ -83,5 +95,7 @@ func Load() (*Config, error) {
 		AIServiceName:     aiService,
 		AllowedBasePath:   allowedBase,
 		UsersDBPath:       usersDB,
+		ProjectsDir:       projectsDir,
+		ProjectsDBPath:    projectsDB,
 	}, nil
 }

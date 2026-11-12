@@ -13,6 +13,7 @@ import (
 	"vpsbot/internal/auth"
 	"vpsbot/internal/cgroups"
 	"vpsbot/internal/config"
+	"vpsbot/internal/projects"
 	"vpsbot/internal/server"
 	"vpsbot/internal/sysinfo"
 	"vpsbot/internal/telegram"
@@ -47,12 +48,17 @@ func main() {
 	sysMgr := sysinfo.New(cfg.AllowedBasePath)
 	cgMgr := cgroups.New(cfg.VPNServiceName, cfg.AIServiceName)
 	aiClient := antigravity.NewClient(cfg.AntigravityAPIURL)
+	projMgr, err := projects.NewManager(cfg.ProjectsDBPath, cfg.ProjectsDir)
+	if err != nil {
+		log.Fatalf("[FATAL] Failed to initialize projects manager: %v", err)
+	}
+	log.Printf("[Init] Projects manager loaded (Database: %s, Root: %s)", cfg.ProjectsDBPath, cfg.ProjectsDir)
 
 	// 5. Initialize Local HTTP Server (:43428)
 	localServer := server.New(cfg.LocalAPIPort, cfg.TelegramAdminID, botAPI)
 
-	// 6. Initialize Telegram Router with Auth Store
-	tgRouter := telegram.New(botAPI, cfg, authStore, sysMgr, cgMgr, aiClient)
+	// 6. Initialize Telegram Router with Auth Store & Projects Manager
+	tgRouter := telegram.New(botAPI, cfg, authStore, sysMgr, cgMgr, aiClient, projMgr)
 
 	// Context for graceful shutdown
 	ctx, cancel := context.WithCancel(context.Background())
