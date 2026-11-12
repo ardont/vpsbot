@@ -1156,9 +1156,9 @@ func (b *Bot) getPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
 			tgbotapi.NewKeyboardButton("📊 Статус"),
 		),
 		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("📦 Бэкап"),
 			tgbotapi.NewKeyboardButton("⚡ Приоритеты"),
 			tgbotapi.NewKeyboardButton("🛡 Защита"),
-			tgbotapi.NewKeyboardButton("🌐 Сервисы"),
 		),
 		tgbotapi.NewKeyboardButtonRow(
 			tgbotapi.NewKeyboardButton("🧹 Очистить RAM"),
