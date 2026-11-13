@@ -1958,8 +1958,9 @@ func (b *Bot) sendTyping(chatID int64) error {
 
 func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID int) {
 	_ = b.sendTyping(chatID)
+	startTime := time.Now()
 
-	waitReq := tgbotapi.NewMessage(chatID, "⏳ <i>Думаю и выполняю задачу...</i>")
+	waitReq := tgbotapi.NewMessage(chatID, "⏳ <i>Думаю и выполняю задачу... (0с)</i>")
 	waitReq.ParseMode = "HTML"
 	if replyToMsgID > 0 {
 		waitReq.ReplyToMessageID = replyToMsgID
@@ -1974,22 +1975,6 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 	ctx, cancel := context.WithTimeout(context.Background(), 2400*time.Second)
 	defer cancel()
 
-	// Keep typing indicator active while Antigravity thinks and executes tool calls
-	stopTyping := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(4 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopTyping:
-				return
-			case <-ticker.C:
-				_ = b.sendTyping(chatID)
-			}
-		}
-	}()
-	defer close(stopTyping)
-
 	type liveStep struct {
 		Action  string
 		Summary string
@@ -1999,6 +1984,32 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 	var steps []liveStep
 	var lastEdit time.Time
 	var editMu sync.Mutex
+
+	// Keep typing indicator active and live timer ticking while waiting
+	stopTyping := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopTyping:
+				return
+			case <-ticker.C:
+				_ = b.sendTyping(chatID)
+				editMu.Lock()
+				if len(steps) == 0 && waitMsgID > 0 && time.Since(lastEdit) >= 3*time.Second {
+					elapsedSec := int(time.Since(startTime).Seconds())
+					waitText := fmt.Sprintf("⏳ <i>Думаю и выполняю задачу... (%dс)</i>", elapsedSec)
+					edit := tgbotapi.NewEditMessageText(chatID, waitMsgID, waitText)
+					edit.ParseMode = "HTML"
+					lastEdit = time.Now()
+					_, _ = b.api.Send(edit)
+				}
+				editMu.Unlock()
+			}
+		}
+	}()
+	defer close(stopTyping)
 
 	onProgress := func(action, summary, detail, output string) {
 		if waitMsgID <= 0 || summary == "" {
@@ -2030,8 +2041,9 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 		}
 		lastEdit = time.Now()
 
+		elapsed := time.Since(startTime).Round(time.Second)
 		var sb strings.Builder
-		sb.WriteString("🧠 <b>Antigravity выполняет задачу:</b>\n\n")
+		sb.WriteString(fmt.Sprintf("🧠 <b>Antigravity выполняет задачу</b> ⏱ <i>(%s)</i>:\n\n", elapsed))
 
 		const maxVisible = 4
 		startIdx := 0
@@ -2070,6 +2082,8 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 				}
 			}
 		}
+
+		sb.WriteString(fmt.Sprintf("\n⏱ <i>В работе: %s (выполняется...)</i>", elapsed))
 
 		edit := tgbotapi.NewEditMessageText(chatID, waitMsgID, sb.String())
 		edit.ParseMode = "HTML"
@@ -2119,12 +2133,18 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 	// Format reply: Convert Markdown to clean Telegram HTML & extract server files
 	formatted := formatter.ConvertMarkdownToTelegramHTML(rawReply)
 
-	// Add active project or global mode indicator at the top
+	// Add active project or global mode indicator at the top with elapsed time
+	totalDuration := time.Since(startTime)
+	durationStr := fmt.Sprintf("%.1fc", totalDuration.Seconds())
+	if totalDuration >= time.Minute {
+		durationStr = fmt.Sprintf("%dм %dс", int(totalDuration.Minutes()), int(totalDuration.Seconds())%60)
+	}
+
 	var projectBadge string
 	if activeProj != nil {
-		projectBadge = fmt.Sprintf("📂 <b>[Проект: %s]</b>\n\n", html.EscapeString(activeProj.Name))
+		projectBadge = fmt.Sprintf("📂 <b>[Проект: %s • ⏱ %s]</b>\n\n", html.EscapeString(activeProj.Name), durationStr)
 	} else {
-		projectBadge = "🌐 <b>[Общий режим]</b>\n\n"
+		projectBadge = fmt.Sprintf("🌐 <b>[Общий режим • ⏱ %s]</b>\n\n", durationStr)
 	}
 	formatted.HTMLText = projectBadge + formatted.HTMLText
 
