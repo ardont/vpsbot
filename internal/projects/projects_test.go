@@ -21,6 +21,7 @@ func TestProjectsManager(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewManager error: %v", err)
 	}
+	mgr.cronConfigFile = filepath.Join(tempDir, "cron.d")
 
 	// 1. Create project
 	proj, err := mgr.CreateProject("Parser", "Тестовый парсер")

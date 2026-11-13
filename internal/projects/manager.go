@@ -63,10 +63,12 @@ type StoreData struct {
 
 // Manager coordinates all project operations, directory management, and persistence.
 type Manager struct {
-	mu       sync.RWMutex
-	filePath string
-	rootDir  string
-	data     StoreData
+	mu               sync.RWMutex
+	filePath         string
+	rootDir          string
+	cronConfigFile   string
+	cronRunnerScript string
+	data             StoreData
 }
 
 // NewManager initializes the project manager, ensures the root directory exists, and loads projects.json.
@@ -83,8 +85,10 @@ func NewManager(filePath, rootDir string) (*Manager, error) {
 	}
 
 	m := &Manager{
-		filePath: filePath,
-		rootDir:  rootDir,
+		filePath:         filePath,
+		rootDir:          rootDir,
+		cronConfigFile:   "/etc/cron.d/superbot-projects",
+		cronRunnerScript: "/opt/superbot/scripts/cron_runner.sh",
 		data: StoreData{
 			Projects:          make(map[string]*Project),
 			UserActiveProject: make(map[string]string),

@@ -184,21 +184,21 @@ func (m *Manager) syncCrontabLocked() error {
 			// Format: <cron_expr> <user> <command>
 			sb.WriteString(fmt.Sprintf("# Project: %s | Task: %s\n", pName, job.Description))
 			sb.WriteString(fmt.Sprintf("%s root %s %q %q\n\n",
-				job.CronExpr, CronRunnerScript, pName, job.ID))
+				job.CronExpr, m.cronRunnerScript, pName, job.ID))
 		}
 	}
 
 	if !hasJobs {
 		// Clean up cron file if no active jobs exist
-		_ = os.Remove(CronConfigFile)
+		_ = os.Remove(m.cronConfigFile)
 		return nil
 	}
 
-	tmpFile := CronConfigFile + ".tmp"
+	tmpFile := m.cronConfigFile + ".tmp"
 	if err := os.WriteFile(tmpFile, []byte(sb.String()), 0644); err != nil {
 		return err
 	}
-	return os.Rename(tmpFile, CronConfigFile)
+	return os.Rename(tmpFile, m.cronConfigFile)
 }
 
 // ExecuteScript runs a file inside the project directory, capturing output and enforcing timeout.
