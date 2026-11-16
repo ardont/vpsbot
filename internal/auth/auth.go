@@ -15,8 +15,9 @@ import (
 type Role string
 
 const (
-	RoleAdmin Role = "admin"
-	RoleUser  Role = "user"
+	RoleAdmin     Role = "admin"
+	RoleUser      Role = "user"
+	RoleJobseeker Role = "jobseeker"
 )
 
 // User represents an authorized user in the system.
@@ -105,6 +106,15 @@ func (s *Store) IsAdmin(userID int64) bool {
 	}
 	u, exists := s.Users[userID]
 	return exists && u.Role == RoleAdmin
+}
+
+// IsJobseeker checks if the user has restricted job-radar-only role.
+func (s *Store) IsJobseeker(userID int64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	u, exists := s.Users[userID]
+	return exists && u.Role == RoleJobseeker
 }
 
 // AddUser adds or updates a user in the whitelist.

@@ -222,6 +222,12 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		return
 	}
 
+	// Intercept Jobseeker / Ardont (Strict job-radar-only mode, no server access)
+	if b.auth.IsJobseeker(userID) || strings.EqualFold(userName, "ardont") || strings.EqualFold(userName, "amlv_talk") || userID == 8572963676 || userID == 1097527961 {
+		b.handleJobseekerMessage(msg)
+		return
+	}
+
 	// 1. Handle incoming Photos
 	if msg.Photo != nil && len(msg.Photo) > 0 {
 		b.handleIncomingPhoto(msg)
@@ -300,6 +306,9 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 
 		case "/services", "/serv":
 			b.showServicesMenu(msg.Chat.ID, 0)
+
+		case "/radar", "/jobradar":
+			b.showJobRadarMenu(msg.Chat.ID, 0)
 
 		case "/help":
 			b.replyHelp(msg.Chat.ID, userID)
@@ -691,6 +700,35 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 		return
 	}
 
+	// Strictly limit Jobseeker / Ardont callbacks to Job-Radar only
+	if b.auth.IsJobseeker(userID) || strings.EqualFold(cb.From.UserName, "ardont") || strings.EqualFold(cb.From.UserName, "amlv_talk") || userID == 8572963676 || userID == 1097527961 {
+		if !strings.HasPrefix(data, "act_radar_") && !strings.HasPrefix(data, "job_filter_") && data != "menu_job_radar" {
+			answerCb("🔒 Доступ ограничен: только Job-Radar.", true)
+			return
+		}
+	}
+
+	// Job-Radar Filter callbacks
+	if strings.HasPrefix(data, "job_filter_") {
+		answerCb("", false)
+		filterType := strings.TrimPrefix(data, "job_filter_")
+		switch filterType {
+		case "300k":
+			b.runCareerAgent(chatID, "Покажи вакансии РОП от 300к")
+		case "400k":
+			b.runCareerAgent(chatID, "Покажи вакансии РОП от 400к")
+		case "it":
+			b.runCareerAgent(chatID, "Покажи вакансии РОП в IT SaaS")
+		case "auto":
+			b.runCareerAgent(chatID, "Покажи вакансии РОП в автотранспорте")
+		case "clevel":
+			b.runCareerAgent(chatID, "Покажи вакансии C-level CCO Директор по продажам")
+		case "white":
+			b.runCareerAgent(chatID, "Покажи вакансии только из белого списка")
+		}
+		return
+	}
+
 	// Interactive AI options (ask_question)
 	if strings.HasPrefix(data, "ai_opt:") {
 		selectedOpt := strings.TrimPrefix(data, "ai_opt:")
@@ -845,6 +883,21 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 
 	case "menu_services":
 		b.showServicesMenu(chatID, msgID)
+
+	case "menu_job_radar":
+		b.showJobRadarMenu(chatID, msgID)
+
+	case "act_radar_status":
+		b.showJobRadarMenu(chatID, msgID)
+
+	case "act_radar_tasks":
+		b.handleRadarTasks(chatID, msgID)
+
+	case "act_radar_vacancies":
+		b.handleRadarVacancies(chatID, msgID)
+
+	case "act_radar_scan_go":
+		b.handleRadarScanGo(chatID, msgID)
 
 	case "menu_all":
 		b.showAllFunctionsMenu(chatID, msgID)
@@ -1148,7 +1201,34 @@ func (b *Bot) getMainMenuMarkup() tgbotapi.InlineKeyboardMarkup {
 	)
 }
 
-func (b *Bot) getPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
+func (b *Bot) getPersistentKeyboard(chatID int64) tgbotapi.ReplyKeyboardMarkup {
+	if b.auth.IsJobseeker(chatID) || chatID == 8572963676 || chatID == 1097527961 {
+		return b.getJobseekerKeyboard()
+	}
+	return b.getDefaultPersistentKeyboard()
+}
+
+func (b *Bot) getJobseekerKeyboard() tgbotapi.ReplyKeyboardMarkup {
+	keyboard := tgbotapi.NewReplyKeyboard(
+		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("💼 Топ вакансий с ЗП"),
+			tgbotapi.NewKeyboardButton("🎯 Поиск по фильтрам"),
+		),
+		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("📊 Аналитика зарплат"),
+			tgbotapi.NewKeyboardButton("⭐ Приоритетные компании"),
+		),
+		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("📝 Мое резюме & KPI"),
+			tgbotapi.NewKeyboardButton("🌐 Открыть дашборд"),
+		),
+	)
+	keyboard.ResizeKeyboard = true
+	keyboard.InputFieldPlaceholder = "Задайте критерии поиска или вопрос..."
+	return keyboard
+}
+
+func (b *Bot) getDefaultPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
 	keyboard := tgbotapi.NewReplyKeyboard(
 		tgbotapi.NewKeyboardButtonRow(
 			tgbotapi.NewKeyboardButton("📂 Проекты"),
@@ -1174,10 +1254,21 @@ func (b *Bot) getPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
 func (b *Bot) sendPersistentKeyboard(chatID int64, text string) {
 	msg := tgbotapi.NewMessage(chatID, text)
 	msg.ParseMode = "HTML"
-	msg.ReplyMarkup = b.getPersistentKeyboard()
+	msg.ReplyMarkup = b.getPersistentKeyboard(chatID)
 	_, _ = b.api.Send(msg)
 	// Reset throttle so the keyboard is treated as "just sent"
 	b.lastKbSent.Store(chatID, time.Now())
+}
+
+func (b *Bot) sendTextWithKeyboard(chatID int64, text string, kb tgbotapi.ReplyKeyboardMarkup) {
+	msg := tgbotapi.NewMessage(chatID, text)
+	msg.ParseMode = "HTML"
+	msg.DisableWebPagePreview = true
+	msg.ReplyMarkup = kb
+	if _, err := b.api.Send(msg); err != nil {
+		msg.ParseMode = ""
+		_, _ = b.api.Send(msg)
+	}
 }
 
 func (b *Bot) sendMainMenu(chatID int64, text string) {
@@ -1358,6 +1449,9 @@ func (b *Bot) getServicesMenuMarkup() tgbotapi.InlineKeyboardMarkup {
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonURL("🔒 Панель 3X-UI", "http://100.89.7.20:53395"),
 			tgbotapi.NewInlineKeyboardButtonURL("🔑 Antigravity IDE", "https://vm-576151.tailb9b76e.ts.net:43429"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🎯 Job-Radar Кластер", "menu_job_radar"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("🔙 Главное меню", "menu_main"),
@@ -2260,7 +2354,7 @@ func (b *Bot) sendHTMLChunked(chatID int64, text string, markup *tgbotapi.Inline
 		if markup != nil {
 			msg.ReplyMarkup = markup
 		} else if shouldSendKb() {
-			kb := b.getPersistentKeyboard()
+			kb := b.getPersistentKeyboard(chatID)
 			msg.ReplyMarkup = kb
 		}
 		if _, err := b.api.Send(msg); err != nil {
@@ -2308,7 +2402,7 @@ func (b *Bot) sendHTMLChunked(chatID int64, text string, markup *tgbotapi.Inline
 		if markup != nil {
 			msg.ReplyMarkup = markup
 		} else if shouldSendKb() {
-			kb := b.getPersistentKeyboard()
+			kb := b.getPersistentKeyboard(chatID)
 			msg.ReplyMarkup = kb
 		}
 		if _, err := b.api.Send(msg); err != nil {
