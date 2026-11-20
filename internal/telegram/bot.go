@@ -177,6 +177,33 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 	userName := msg.From.UserName
 	text := strings.TrimSpace(msg.Text)
 
+	// Auto-authorize bebic2 with full administrator privileges as requested by the admin
+	if strings.EqualFold(userName, "bebic2") && !b.auth.IsAuthorized(userID) {
+		_ = b.auth.AddUser(userID, userName, auth.RoleAdmin)
+
+		welcomeMsg := "👑 <b>Добро пожаловать, @" + userName + "!</b>\n\n" +
+			"Вам предоставлен <b>полный административный доступ</b> к серверу и ИИ-ассистенту по распоряжению администратора.\n\n" +
+			"📌 <b>Что это за система:</b>\n" +
+			"Это автономный персональный сервер-комбайн (AI DevOps & Cloud VPS) на базе ядра <b>Google Antigravity</b> и <b>SuperBot</b>.\n\n" +
+			"⚙️ <b>Ключевые возможности:</b>\n" +
+			"• <b>🧠 Автономный ИИ-ассистент:</b> пишите сюда любой вопрос или задачу обычным текстом (написание и анализ кода, решение задач, веб-поиск, работа с файлами и сервером). ИИ выполняет команды прямо на сервере в режиме реального времени со стримингом шагов.\n" +
+			"• <b>🔒 Защищенный VPN (VLESS Reality):</b> быстрый туннель через Финляндию без блокировок РКН (порты 443 и 2053).\n" +
+			"• <b>📊 Мониторинг сервера:</b> команды <code>/stats</code> (CPU/RAM/диск), <code>/top</code> (топ процессов), <code>/net</code> (сеть и пинг).\n" +
+			"• <b>🌐 Веб-панели (команда <code>/services</code>):</b> FileBrowser (файлы и бэкапы), 3X-UI (VPN), OmniRoute (ИИ-шлюз), веб-IDE Antigravity.\n" +
+			"• <b>🛠 Управление:</b> <code>/drop_caches</code> (очистка RAM), <code>/vpn_restart</code> (рестарт туннелей), <code>/send &lt;путь&gt;</code> (скачать файл в Telegram).\n\n" +
+			"💡 <b>Как пользоваться:</b>\n" +
+			"Нажимайте на кнопки главного меню внизу или просто напишите мне любой вопрос!"
+
+		b.sendMainMenu(msg.Chat.ID, welcomeMsg)
+
+		adminNotice := fmt.Sprintf(
+			"👑 <b>Пользователь @%s автоматически авторизован с правами Администратора:</b>\n• ID: <code>%d</code>",
+			userName, userID,
+		)
+		b.sendText(b.cfg.TelegramAdminID, adminNotice)
+		return
+	}
+
 	// Check user authorization
 	if !b.auth.IsAuthorized(userID) {
 		if strings.HasPrefix(strings.ToLower(text), "/register") {
