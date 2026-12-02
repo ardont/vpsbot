@@ -27,6 +27,15 @@ type GroupReminder struct {
 	LastSentDate string `json:"last_sent_date,omitempty"`
 }
 
+// GroupTask represents a checklist task item in a group.
+type GroupTask struct {
+	ID        string `json:"id"`
+	Text      string `json:"text"`
+	Done      bool   `json:"done"`
+	AddedBy   string `json:"added_by,omitempty"`
+	CreatedAt string `json:"created_at"`
+}
+
 // GroupConfig holds authorization and settings for a specific Telegram group or supergroup.
 type GroupConfig struct {
 	ChatID       int64            `json:"chat_id"`
@@ -34,6 +43,7 @@ type GroupConfig struct {
 	AccessMode   GroupAccessMode  `json:"access_mode"`
 	AllowedUsers []int64          `json:"allowed_users"`
 	Reminders    []*GroupReminder `json:"reminders"`
+	Tasks        []*GroupTask     `json:"tasks"`
 	UpdatedAt    time.Time        `json:"updated_at"`
 }
 
@@ -44,7 +54,7 @@ type DueReminder struct {
 	Text   string
 }
 
-// GroupStore manages persistent group settings and reminders.
+// GroupStore manages persistent group settings, reminders, and checklists.
 type GroupStore struct {
 	filePath string
 	adminID  int64
@@ -72,6 +82,19 @@ func NewGroupStore(filePath string, adminID int64) (*GroupStore, error) {
 		gs.Groups = make(map[int64]*GroupConfig)
 	}
 
+	// Guarantee slices initialized
+	for _, g := range gs.Groups {
+		if g.Reminders == nil {
+			g.Reminders = make([]*GroupReminder, 0)
+		}
+		if g.Tasks == nil {
+			g.Tasks = make([]*GroupTask, 0)
+		}
+		if g.AllowedUsers == nil {
+			g.AllowedUsers = make([]int64, 0)
+		}
+	}
+
 	return gs, nil
 }
 
@@ -88,13 +111,28 @@ func (gs *GroupStore) GetOrCreateGroup(chatID int64, title string) *GroupConfig 
 			AccessMode:   GroupModeAdminOnly, // Safe default: only admin until configured
 			AllowedUsers: []int64{gs.adminID},
 			Reminders:    make([]*GroupReminder, 0),
+			Tasks:        make([]*GroupTask, 0),
 			UpdatedAt:    time.Now(),
 		}
 		gs.Groups[chatID] = g
 		_ = gs.save()
-	} else if title != "" && g.Title != title {
-		g.Title = title
-		_ = gs.save()
+	} else {
+		changed := false
+		if title != "" && g.Title != title {
+			g.Title = title
+			changed = true
+		}
+		if g.Tasks == nil {
+			g.Tasks = make([]*GroupTask, 0)
+			changed = true
+		}
+		if g.Reminders == nil {
+			g.Reminders = make([]*GroupReminder, 0)
+			changed = true
+		}
+		if changed {
+			_ = gs.save()
+		}
 	}
 	return g
 }
@@ -119,6 +157,7 @@ func (gs *GroupStore) SetGroupMode(chatID int64, title string, mode GroupAccessM
 			AccessMode:   mode,
 			AllowedUsers: []int64{gs.adminID},
 			Reminders:    make([]*GroupReminder, 0),
+			Tasks:        make([]*GroupTask, 0),
 			UpdatedAt:    time.Now(),
 		}
 		gs.Groups[chatID] = g
@@ -221,6 +260,7 @@ func (gs *GroupStore) AddReminder(chatID int64, title string, timeMSK string, te
 			AccessMode:   GroupModeAdminOnly,
 			AllowedUsers: []int64{gs.adminID},
 			Reminders:    make([]*GroupReminder, 0),
+			Tasks:        make([]*GroupTask, 0),
 			UpdatedAt:    time.Now(),
 		}
 		gs.Groups[chatID] = g
@@ -259,6 +299,100 @@ func (gs *GroupStore) DeleteReminder(chatID int64, remID string) error {
 	g.Reminders = newList
 	g.UpdatedAt = time.Now()
 	return gs.save()
+}
+
+// AddTask adds a checklist item to the group.
+func (gs *GroupStore) AddTask(chatID int64, title string, text string, addedBy string) (*GroupTask, error) {
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+
+	g, exists := gs.Groups[chatID]
+	if !exists {
+		g = &GroupConfig{
+			ChatID:       chatID,
+			Title:        title,
+			AccessMode:   GroupModeAdminOnly,
+			AllowedUsers: []int64{gs.adminID},
+			Reminders:    make([]*GroupReminder, 0),
+			Tasks:        make([]*GroupTask, 0),
+			UpdatedAt:    time.Now(),
+		}
+		gs.Groups[chatID] = g
+	}
+
+	if g.Tasks == nil {
+		g.Tasks = make([]*GroupTask, 0)
+	}
+
+	taskID := fmt.Sprintf("t_%d", time.Now().UnixNano()%1000000)
+	task := &GroupTask{
+		ID:        taskID,
+		Text:      text,
+		Done:      false,
+		AddedBy:   addedBy,
+		CreatedAt: time.Now().Format("2006-01-02 15:04"),
+	}
+
+	g.Tasks = append(g.Tasks, task)
+	g.UpdatedAt = time.Now()
+	_ = gs.save()
+	return task, nil
+}
+
+// ToggleTask flips completion status of a checklist item.
+func (gs *GroupStore) ToggleTask(chatID int64, taskID string) (bool, error) {
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+
+	g, exists := gs.Groups[chatID]
+	if !exists {
+		return false, fmt.Errorf("группа не найдена")
+	}
+
+	for _, t := range g.Tasks {
+		if t.ID == taskID {
+			t.Done = !t.Done
+			g.UpdatedAt = time.Now()
+			_ = gs.save()
+			return t.Done, nil
+		}
+	}
+	return false, fmt.Errorf("задача не найдена")
+}
+
+// DeleteTask removes a checklist item.
+func (gs *GroupStore) DeleteTask(chatID int64, taskID string) error {
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+
+	g, exists := gs.Groups[chatID]
+	if !exists {
+		return fmt.Errorf("группа не найдена")
+	}
+
+	newTasks := make([]*GroupTask, 0, len(g.Tasks))
+	for _, t := range g.Tasks {
+		if t.ID != taskID {
+			newTasks = append(newTasks, t)
+		}
+	}
+	g.Tasks = newTasks
+	g.UpdatedAt = time.Now()
+	return gs.save()
+}
+
+// GetTasks returns all tasks for a group.
+func (gs *GroupStore) GetTasks(chatID int64) []*GroupTask {
+	gs.mu.RLock()
+	defer gs.mu.RUnlock()
+
+	g, exists := gs.Groups[chatID]
+	if !exists || g.Tasks == nil {
+		return nil
+	}
+	list := make([]*GroupTask, len(g.Tasks))
+	copy(list, g.Tasks)
+	return list
 }
 
 // ListGroups returns all configured groups.

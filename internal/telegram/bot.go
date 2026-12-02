@@ -446,6 +446,71 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		case "/reminders":
 			b.showGroupRemindersList(msg.Chat.ID, msg.Chat.ID)
 
+		case "/todo", "/checklist", "/tasks":
+			b.showGroupChecklist(msg.Chat.ID, 0, msg.Chat.ID)
+
+		case "/addtask", "/task":
+			if len(args) == 0 {
+				b.sendText(msg.Chat.ID, "Использование: <code>/addtask &lt;текст задачи&gt;</code>\nПример: <code>/addtask Подготовить драфт отчёта к 18:00</code>")
+				return
+			}
+			author := msg.From.FirstName
+			if msg.From.UserName != "" {
+				author = "@" + msg.From.UserName
+			}
+			taskText := strings.Join(args, " ")
+			grpTitle := msg.Chat.Title
+			if grpTitle == "" {
+				grpTitle = "Чат"
+			}
+			task, err := b.groups.AddTask(msg.Chat.ID, grpTitle, taskText, author)
+			if err != nil {
+				b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка: %s", err.Error()))
+				return
+			}
+			b.sendText(msg.Chat.ID, fmt.Sprintf("✅ <b>Задача добавлена в чек-лист!</b>\n\n📌 <b>%s</b> <i>(добавил %s)</i>\n🆔 <code>%s</code>\n\nПосмотреть все: /todo", html.EscapeString(task.Text), html.EscapeString(author), task.ID))
+
+		case "/done":
+			if len(args) == 0 {
+				b.sendText(msg.Chat.ID, "Использование: <code>/done &lt;ID задачи&gt;</code>\nПример: <code>/done t_123456</code>\nСписок задач: /todo")
+				return
+			}
+			done, err := b.groups.ToggleTask(msg.Chat.ID, args[0])
+			if err != nil {
+				b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка: %s", err.Error()))
+				return
+			}
+			statusWord := "отмечена как выполненная ✅"
+			if !done {
+				statusWord = "возвращена в работу ⬜"
+			}
+			b.sendText(msg.Chat.ID, fmt.Sprintf("Задача <code>%s</code> %s.\nЧек-лист: /todo", html.EscapeString(args[0]), statusWord))
+
+		case "/pin":
+			if msg.ReplyToMessage != nil {
+				b.pinMessage(msg.Chat.ID, msg.ReplyToMessage.MessageID)
+			} else if len(args) > 0 {
+				pinnedText := fmt.Sprintf("📌 <b>Закрепленное объявление:</b>\n\n%s", html.EscapeString(strings.Join(args, " ")))
+				pMsg := tgbotapi.NewMessage(msg.Chat.ID, pinnedText)
+				pMsg.ParseMode = "HTML"
+				sent, err := b.api.Send(pMsg)
+				if err == nil {
+					b.pinMessage(msg.Chat.ID, sent.MessageID)
+				}
+			} else {
+				b.sendText(msg.Chat.ID, "Ответьте реплаем на сообщение, которое нужно закрепить: <code>/pin</code>, или отправьте текст: <code>/pin Текст объявления</code>")
+			}
+
+		case "/checkin", "/синк":
+			b.showGroupCheckinPrompt(msg.Chat.ID)
+
+		case "/summary", "/итоги":
+			summaryPrompt := "Подведи краткие структурированные итоги текущего диалога и последних сообщений в этой группе. Выдели:\n1. 📌 Главные решения и договоренности\n2. 📋 Чек-лист конкретных задач\n3. ⏳ Дедлайны и ответственные лица."
+			if isGroup {
+				summaryPrompt = fmt.Sprintf("[Запрос итогов от %s в группе «%s»]: %s", msg.From.FirstName, msg.Chat.Title, summaryPrompt)
+			}
+			b.handleAIQuery(msg.Chat.ID, userID, summaryPrompt, msg.MessageID)
+
 		case "/stats", "/status":
 			b.replyQuickStatus(msg.Chat.ID)
 
@@ -669,6 +734,13 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 
 	// 4. Normal text query -> send to Antigravity AI Bridge with quote / reply context
 	enrichedPrompt := buildPromptWithReplyContext(msg, b.api.Self.UserName)
+	if isGroup {
+		senderName := msg.From.FirstName
+		if msg.From.UserName != "" {
+			senderName = "@" + msg.From.UserName
+		}
+		enrichedPrompt = fmt.Sprintf("[%s в группе «%s»]: %s", senderName, msg.Chat.Title, enrichedPrompt)
+	}
 	b.handleAIQuery(msg.Chat.ID, userID, enrichedPrompt, msg.MessageID)
 }
 
@@ -2337,8 +2409,6 @@ func (b *Bot) replyHelp(chatID, userID int64) {
 	sb.WriteString("• /stats — Метрики CPU, RAM, ZRAM/Swap, Диск, Uptime\n")
 	sb.WriteString("• /services — Веб-сервисы (FileBrowser, OmniRoute, 3X-UI, IDE)\n")
 	sb.WriteString("• /mail — Проверка почты (Gmail & Mail.ru)\n")
-	sb.WriteString("• /remind &lt;ЧЧ:ММ&gt; &lt;текст&gt; — Задать напоминание для чата или группы\n")
-	sb.WriteString("• /reminders — Список активных напоминаний в чате\n")
 	sb.WriteString("• /drop_caches — Очистка неактивного кэша RAM\n")
 	sb.WriteString("• /net — Сетевая активность и интерфейсы\n")
 	sb.WriteString("• /top — Топ процессов по памяти\n")
@@ -2346,6 +2416,16 @@ func (b *Bot) replyHelp(chatID, userID int64) {
 	sb.WriteString("• /find &lt;маска&gt; — Поиск файлов\n")
 	sb.WriteString("• /send &lt;путь&gt; — Скачать файл или ZIP папки в Telegram\n")
 	sb.WriteString("• /new — Сбросить контекст диалога с ИИ\n\n")
+
+	sb.WriteString("<b>👥 Управление группой и командными задачами:</b>\n")
+	sb.WriteString("• /todo или /checklist — Интерактивный чек-лист задач группы\n")
+	sb.WriteString("• /addtask &lt;текст&gt; — Добавить задачу в чек-лист группы\n")
+	sb.WriteString("• /done &lt;id&gt; — Отметить задачу выполненной\n")
+	sb.WriteString("• /pin — Закрепить сообщение или объявление в группе\n")
+	sb.WriteString("• /summary — Структурировать диалог, выделить решения и чеклист\n")
+	sb.WriteString("• /checkin — Синхронизация статуса и фокуса участников\n")
+	sb.WriteString("• /remind &lt;ЧЧ:ММ&gt; &lt;текст&gt; — Задать напоминание для чата или группы\n")
+	sb.WriteString("• /reminders — Список активных напоминаний в чате\n\n")
 
 	sb.WriteString("<b>📂 Управление проектами:</b>\n")
 	sb.WriteString("• /projects — Список проектов и панель управления\n")
@@ -2528,7 +2608,7 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 		finalPrompt = fmt.Sprintf("Контекст проекта: %s. Рабочая директория: %s.\n\n%s",
 			activeProj.Name, activeProj.Path, prompt)
 	} else {
-		activeConvID = b.getSession(userID)
+		activeConvID = b.getSession(chatID)
 		finalPrompt = prompt
 	}
 
@@ -2550,7 +2630,7 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 		if activeProj != nil {
 			_ = b.projMgr.SetProjectConversationID(activeProj.Name, resp.ConversationID)
 		} else {
-			b.setSession(userID, resp.ConversationID)
+			b.setSession(chatID, resp.ConversationID)
 		}
 	}
 
@@ -2622,6 +2702,10 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 		}
 		markup := tgbotapi.NewInlineKeyboardMarkup(rows...)
 		optMarkup = &markup
+	} else if chatID < 0 {
+		// Attach group action buttons (Checklist, Reminders, Pin, Checkin)
+		grpMarkup := b.getGroupReplyMarkup(chatID, replyToMsgID)
+		optMarkup = &grpMarkup
 	}
 
 	// Remove wait message

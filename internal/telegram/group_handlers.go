@@ -372,5 +372,168 @@ func (b *Bot) handleGroupAndUserCallbacks(cb *tgbotapi.CallbackQuery) bool {
 		return true
 	}
 
+	// 9. Show Group Checklist: grp_todo_{chatID}
+	if strings.HasPrefix(data, "grp_todo_") {
+		grpIDStr := strings.TrimPrefix(data, "grp_todo_")
+		grpID, _ := strconv.ParseInt(grpIDStr, 10, 64)
+		b.showGroupChecklist(cb.Message.Chat.ID, 0, grpID)
+		return true
+	}
+
+	// 10. Toggle Task: grp_task_toggle_{chatID}_{taskID}
+	if strings.HasPrefix(data, "grp_task_toggle_") {
+		parts := strings.Split(data, "_")
+		if len(parts) >= 5 {
+			grpID, _ := strconv.ParseInt(parts[3], 10, 64)
+			taskID := parts[4]
+			_, _ = b.groups.ToggleTask(grpID, taskID)
+			b.showGroupChecklist(cb.Message.Chat.ID, cb.Message.MessageID, grpID)
+			return true
+		}
+	}
+
+	// 11. Delete Task: grp_task_del_{chatID}_{taskID}
+	if strings.HasPrefix(data, "grp_task_del_") {
+		parts := strings.Split(data, "_")
+		if len(parts) >= 5 {
+			grpID, _ := strconv.ParseInt(parts[3], 10, 64)
+			taskID := parts[4]
+			_ = b.groups.DeleteTask(grpID, taskID)
+			b.showGroupChecklist(cb.Message.Chat.ID, cb.Message.MessageID, grpID)
+			return true
+		}
+	}
+
+	// 12. Pin Message: grp_pin_{chatID}_{msgID}
+	if strings.HasPrefix(data, "grp_pin_") {
+		parts := strings.Split(data, "_")
+		if len(parts) >= 4 {
+			grpID, _ := strconv.ParseInt(parts[2], 10, 64)
+			msgID, _ := strconv.Atoi(parts[3])
+			b.pinMessage(grpID, msgID)
+			return true
+		}
+	}
+
+	// 13. Group Check-in: grp_checkin_{chatID}
+	if strings.HasPrefix(data, "grp_checkin_") {
+		grpIDStr := strings.TrimPrefix(data, "grp_checkin_")
+		grpID, _ := strconv.ParseInt(grpIDStr, 10, 64)
+		b.showGroupCheckinPrompt(grpID)
+		return true
+	}
+
+	// 14. Hint for adding task: grp_addtask_hint_{chatID}
+	if strings.HasPrefix(data, "grp_addtask_hint_") {
+		b.sendText(cb.Message.Chat.ID, "📝 <b>Как добавить задачу в чек-лист группы:</b>\nОтправьте команду:\n<code>/addtask &lt;текст задачи&gt;</code>\n\nПример:\n<code>/addtask Подготовить драфт презентации к пятнице</code>")
+		return true
+	}
+
 	return false
+}
+
+// showGroupChecklist displays an interactive checklist for the group with toggle/delete buttons.
+func (b *Bot) showGroupChecklist(chatID int64, editMsgID int, targetGroupID int64) {
+	g := b.groups.GetOrCreateGroup(targetGroupID, "")
+	tasks := b.groups.GetTasks(targetGroupID)
+
+	total := len(tasks)
+	doneCount := 0
+	for _, t := range tasks {
+		if t.Done {
+			doneCount++
+		}
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("📋 <b>Чек-лист задач группы «%s»</b>\n", html.EscapeString(g.Title)))
+	sb.WriteString(fmt.Sprintf("📊 Прогресс: <b>%d из %d</b> выполнено\n\n", doneCount, total))
+
+	var rows [][]tgbotapi.InlineKeyboardButton
+
+	if total == 0 {
+		sb.WriteString("<i>В группе пока нет задач. Добавьте первую задачу командой:</i>\n<code>/addtask &lt;текст задачи&gt;</code>\n")
+	} else {
+		for i, t := range tasks {
+			statusIcon := "⬜"
+			if t.Done {
+				statusIcon = "✅"
+			}
+			authorInfo := ""
+			if t.AddedBy != "" {
+				authorInfo = fmt.Sprintf(" <i>(от %s)</i>", html.EscapeString(t.AddedBy))
+			}
+			sb.WriteString(fmt.Sprintf("%s <b>%d.</b> %s%s\n", statusIcon, i+1, html.EscapeString(t.Text), authorInfo))
+
+			btnToggle := tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("%s #%d", statusIcon, i+1), fmt.Sprintf("grp_task_toggle_%d_%s", targetGroupID, t.ID))
+			btnDel := tgbotapi.NewInlineKeyboardButtonData("❌", fmt.Sprintf("grp_task_del_%d_%s", targetGroupID, t.ID))
+			rows = append(rows, []tgbotapi.InlineKeyboardButton{btnToggle, btnDel})
+		}
+	}
+
+	btnHint := tgbotapi.NewInlineKeyboardButtonData("➕ Добавить задачу", fmt.Sprintf("grp_addtask_hint_%d", targetGroupID))
+	btnRems := tgbotapi.NewInlineKeyboardButtonData("⏰ Напоминания", fmt.Sprintf("grp_rems_%d", targetGroupID))
+	btnCheckin := tgbotapi.NewInlineKeyboardButtonData("🎯 Синхронизация / Чек-ин", fmt.Sprintf("grp_checkin_%d", targetGroupID))
+
+	rows = append(rows, []tgbotapi.InlineKeyboardButton{btnHint, btnRems})
+	rows = append(rows, []tgbotapi.InlineKeyboardButton{btnCheckin})
+
+	markup := tgbotapi.NewInlineKeyboardMarkup(rows...)
+
+	if editMsgID > 0 {
+		edit := tgbotapi.NewEditMessageText(chatID, editMsgID, sb.String())
+		edit.ParseMode = "HTML"
+		edit.ReplyMarkup = &markup
+		_, _ = b.api.Send(edit)
+	} else {
+		msg := tgbotapi.NewMessage(chatID, sb.String())
+		msg.ParseMode = "HTML"
+		msg.ReplyMarkup = markup
+		_, _ = b.api.Send(msg)
+	}
+}
+
+// pinMessage pins a Telegram message in a group.
+func (b *Bot) pinMessage(chatID int64, msgID int) {
+	pinCfg := tgbotapi.PinChatMessageConfig{
+		ChatID:              chatID,
+		MessageID:           msgID,
+		DisableNotification: true,
+	}
+	_, err := b.api.Request(pinCfg)
+	if err != nil {
+		b.sendText(chatID, "⚠️ <b>Не удалось закрепить сообщение.</b>\nУбедитесь, что боту выдано право «Закрепление сообщений» в настройках администраторов этой группы.")
+	} else {
+		b.sendText(chatID, "📌 <b>Сообщение успешно закреплено в группе!</b>")
+	}
+}
+
+// showGroupCheckinPrompt sends a proactive group status sync question.
+func (b *Bot) showGroupCheckinPrompt(chatID int64) {
+	text := "🎯 <b>Синхронизация группы / Чек-ин:</b>\n\n" +
+		"• Что удалось сделать по задачам?\n" +
+		"• Какой главный фокус и дедлайны на сегодня?\n" +
+		"• Есть ли сложности или блокеры?\n\n" +
+		"💬 <i>Ответьте мне реплаем на это сообщение — я структурирую ответы и обновлю чек-лист группы!</i>"
+
+	btnTodo := tgbotapi.NewInlineKeyboardButtonData("📋 Открыть чек-лист", fmt.Sprintf("grp_todo_%d", chatID))
+	btnRemind := tgbotapi.NewInlineKeyboardButtonData("⏰ Напоминания", fmt.Sprintf("grp_rems_%d", chatID))
+
+	msg := tgbotapi.NewMessage(chatID, text)
+	msg.ParseMode = "HTML"
+	msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup([]tgbotapi.InlineKeyboardButton{btnTodo, btnRemind})
+	_, _ = b.api.Send(msg)
+}
+
+// getGroupReplyMarkup returns the standard action keyboard attached below AI answers in groups.
+func (b *Bot) getGroupReplyMarkup(chatID int64, msgID int) tgbotapi.InlineKeyboardMarkup {
+	btnTodo := tgbotapi.NewInlineKeyboardButtonData("📋 Чек-лист", fmt.Sprintf("grp_todo_%d", chatID))
+	btnRems := tgbotapi.NewInlineKeyboardButtonData("⏰ Напоминания", fmt.Sprintf("grp_rems_%d", chatID))
+	btnPin := tgbotapi.NewInlineKeyboardButtonData("📌 Закрепить", fmt.Sprintf("grp_pin_%d_%d", chatID, msgID))
+	btnCheckin := tgbotapi.NewInlineKeyboardButtonData("🎯 Чек-ин", fmt.Sprintf("grp_checkin_%d", chatID))
+
+	return tgbotapi.NewInlineKeyboardMarkup(
+		[]tgbotapi.InlineKeyboardButton{btnTodo, btnRems},
+		[]tgbotapi.InlineKeyboardButton{btnPin, btnCheckin},
+	)
 }
