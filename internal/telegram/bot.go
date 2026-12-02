@@ -1,12 +1,14 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"html"
 	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"os/exec"
@@ -32,6 +34,7 @@ type Bot struct {
 	api          *tgbotapi.BotAPI
 	cfg          *config.Config
 	auth         *auth.Store
+	groups       *auth.GroupStore
 	sys          *sysinfo.SysInfo
 	cg           *cgroups.Manager
 	aiCli        *antigravity.Client
@@ -51,11 +54,16 @@ func New(
 	cg *cgroups.Manager,
 	aiCli *antigravity.Client,
 	projMgr *projects.Manager,
+	groupStore *auth.GroupStore,
 ) *Bot {
+	if groupStore == nil {
+		groupStore, _ = auth.NewGroupStore("/opt/superbot/groups.json", cfg.TelegramAdminID)
+	}
 	b := &Bot{
 		api:          api,
 		cfg:          cfg,
 		auth:         authStore,
+		groups:       groupStore,
 		sys:          sys,
 		cg:           cg,
 		aiCli:        aiCli,
@@ -121,6 +129,9 @@ func (b *Bot) setSession(userID int64, convID string) {
 func (b *Bot) StartPolling(ctx context.Context) error {
 	log.Printf("[Telegram] Bot @%s started polling. Master Admin ID: %d", b.api.Self.UserName, b.cfg.TelegramAdminID)
 
+	// Start background reminder worker for group and personal schedules
+	go b.startReminderWorker(ctx)
+
 	offset := 0
 	for {
 		select {
@@ -177,80 +188,86 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 	userName := msg.From.UserName
 	text := strings.TrimSpace(msg.Text)
 
-	// Auto-authorize bebic2 with full administrator privileges as requested by the admin
-	if strings.EqualFold(userName, "bebic2") && !b.auth.IsAuthorized(userID) {
-		_ = b.auth.AddUser(userID, userName, auth.RoleAdmin)
+	isGroup := msg.Chat.IsGroup() || msg.Chat.IsSuperGroup() || msg.Chat.Type == "group" || msg.Chat.Type == "supergroup"
 
-		welcomeMsg := "👑 <b>Добро пожаловать, @" + userName + "!</b>\n\n" +
-			"Вам предоставлен <b>полный административный доступ</b> к серверу и ИИ-ассистенту по распоряжению администратора.\n\n" +
-			"📌 <b>Что это за система:</b>\n" +
-			"Это автономный персональный сервер-комбайн (AI DevOps & Cloud VPS) на базе ядра <b>Google Antigravity</b> и <b>SuperBot</b>.\n\n" +
-			"⚙️ <b>Ключевые возможности:</b>\n" +
-			"• <b>🧠 Автономный ИИ-ассистент:</b> пишите сюда любой вопрос или задачу обычным текстом (написание и анализ кода, решение задач, веб-поиск, работа с файлами и сервером). ИИ выполняет команды прямо на сервере в режиме реального времени со стримингом шагов.\n" +
-			"• <b>🔒 Защищенный VPN (VLESS Reality):</b> быстрый туннель через Финляндию без блокировок РКН (порты 443 и 2053).\n" +
-			"• <b>📊 Мониторинг сервера:</b> команды <code>/stats</code> (CPU/RAM/диск), <code>/top</code> (топ процессов), <code>/net</code> (сеть и пинг).\n" +
-			"• <b>🌐 Веб-панели (команда <code>/services</code>):</b> FileBrowser (файлы и бэкапы), 3X-UI (VPN), OmniRoute (ИИ-шлюз), веб-IDE Antigravity.\n" +
-			"• <b>🛠 Управление:</b> <code>/drop_caches</code> (очистка RAM), <code>/vpn_restart</code> (рестарт туннелей), <code>/send &lt;путь&gt;</code> (скачать файл в Telegram).\n\n" +
-			"💡 <b>Как пользоваться:</b>\n" +
-			"Нажимайте на кнопки главного меню внизу или просто напишите мне любой вопрос!"
+	// 1. Group Message Handling
+	if isGroup {
+		// Register group in store (defaults to safe admin_only mode if new)
+		_ = b.groups.GetOrCreateGroup(msg.Chat.ID, msg.Chat.Title)
 
-		b.sendMainMenu(msg.Chat.ID, welcomeMsg)
+		botName := ""
+		if b.api.Self.UserName != "" {
+			botName = b.api.Self.UserName
+		}
 
-		adminNotice := fmt.Sprintf(
-			"👑 <b>Пользователь @%s автоматически авторизован с правами Администратора:</b>\n• ID: <code>%d</code>",
-			userName, userID,
-		)
-		b.sendText(b.cfg.TelegramAdminID, adminNotice)
-		return
-	}
+		isMentioned := botName != "" && (strings.Contains(text, "@"+botName) || strings.Contains(strings.ToLower(text), "@"+strings.ToLower(botName)))
+		isReplyToBot := msg.ReplyToMessage != nil && msg.ReplyToMessage.From != nil && msg.ReplyToMessage.From.ID == b.api.Self.ID
+		isCmd := strings.HasPrefix(text, "/")
 
-	// Check user authorization
-	if !b.auth.IsAuthorized(userID) {
-		if strings.HasPrefix(strings.ToLower(text), "/register") {
-			parts := strings.Fields(text)
-			if len(parts) < 2 {
-				b.sendText(msg.Chat.ID, "Укажите инвайт-код: <code>/register ВАШ_КОД</code>")
-				return
-			}
-			code := strings.ToLower(parts[1])
-			if err := b.auth.RedeemInvite(code, userID, userName); err != nil {
-				b.sendText(msg.Chat.ID, fmt.Sprintf("❌ <b>Ошибка регистрации:</b> %s", err.Error()))
-				return
-			}
-
-			b.sendMainMenu(msg.Chat.ID, "🎉 <b>Доступ успешно предоставлен!</b>\nДобро пожаловать в SuperBot.")
-
-			adminNotice := fmt.Sprintf(
-				"✅ <b>Новый пользователь зарегистрирован по инвайту:</b>\n• User: @%s\n• ID: <code>%d</code>",
-				userName, userID,
-			)
-			b.sendText(b.cfg.TelegramAdminID, adminNotice)
+		// Ignore group chatter not addressed to bot
+		if !isMentioned && !isReplyToBot && !isCmd {
 			return
 		}
 
-		accessDeniedMsg := fmt.Sprintf(
-			"🔒 <b>Доступ ограничен</b>\n\n"+
-				"Бот работает в приватном режиме для авторизованных пользователей сервера.\n"+
-				"Ваш Telegram ID: <code>%d</code>\n\n"+
-				"<b>Как получить доступ:</b>\n"+
-				"1. Передайте ваш ID администратору сервера.\n"+
-				"2. Или активируйте инвайт-код командой:\n"+
-				"<code>/register ВАШ_КОД</code>",
-			userID,
-		)
-		b.sendText(msg.Chat.ID, accessDeniedMsg)
+		// Clean bot username from message text
+		if botName != "" {
+			text = strings.ReplaceAll(text, "@"+botName, "")
+			text = strings.ReplaceAll(text, "@"+strings.ToLower(botName), "")
+			text = strings.TrimSpace(text)
+			msg.Text = text
+		}
 
-		fullName := strings.TrimSpace(msg.From.FirstName + " " + msg.From.LastName)
-		adminAlert := fmt.Sprintf(
-			"🔔 <b>Запрос доступа:</b> @%s (%s)\nID: <code>%d</code>\nДля добавления: <code>/adduser %d %s</code>",
-			userName, fullName, userID, userID, userName,
-		)
-		b.sendText(b.cfg.TelegramAdminID, adminAlert)
-		return
+		// Check if user is allowed in this group
+		if !b.groups.IsUserAllowed(msg.Chat.ID, userID, b.auth.IsAdmin(userID), b.auth.IsAuthorized(userID)) {
+			accessDenied := "🔒 <b>Доступ ограничен</b>\nВ этой группе использование бота ограничено администратором."
+			b.sendText(msg.Chat.ID, accessDenied)
+
+			fullName := strings.TrimSpace(msg.From.FirstName + " " + msg.From.LastName)
+			b.sendGroupAccessRequestToAdmin(msg.Chat.ID, msg.Chat.Title, userID, userName, fullName, text)
+			return
+		}
+	} else {
+		// 2. Private Message Handling: Check user authorization
+		if !b.auth.IsAuthorized(userID) {
+			if strings.HasPrefix(strings.ToLower(text), "/register") {
+				parts := strings.Fields(text)
+				if len(parts) < 2 {
+					b.sendText(msg.Chat.ID, "Укажите инвайт-код: <code>/register ВАШ_КОД</code>")
+					return
+				}
+				code := strings.ToLower(parts[1])
+				if err := b.auth.RedeemInvite(code, userID, userName); err != nil {
+					b.sendText(msg.Chat.ID, fmt.Sprintf("❌ <b>Ошибка регистрации:</b> %s", err.Error()))
+					return
+				}
+
+				b.sendMainMenu(msg.Chat.ID, "🎉 <b>Доступ успешно предоставлен!</b>\nДобро пожаловать в SuperBot.")
+
+				adminNotice := fmt.Sprintf(
+					"✅ <b>Новый пользователь зарегистрирован по инвайту:</b>\n• User: @%s\n• ID: <code>%d</code>",
+					userName, userID,
+				)
+				b.sendText(b.cfg.TelegramAdminID, adminNotice)
+				return
+			}
+
+			accessDeniedMsg := fmt.Sprintf(
+				"🔒 <b>Доступ ожидает подтверждения</b>\n\n"+
+					"Бот работает в приватном режиме для авторизованных пользователей сервера.\n"+
+					"Ваш Telegram ID: <code>%d</code>\n\n"+
+					"Запрос на предоставление доступа отправлен администратору сервера. Ожидайте подтверждения прав доступа.",
+				userID,
+			)
+			b.sendText(msg.Chat.ID, accessDeniedMsg)
+
+			fullName := strings.TrimSpace(msg.From.FirstName + " " + msg.From.LastName)
+			b.sendUserAccessRequestToAdmin(userID, userName, fullName, "Личный диалог", text)
+			return
+		}
 	}
 
-	// Intercept Jobseeker / Ardont (Strict job-radar-only mode, no server access)
-	if b.auth.IsJobseeker(userID) || strings.EqualFold(userName, "ardont") || strings.EqualFold(userName, "amlv_talk") || userID == 8572963676 || userID == 1097527961 {
+	// 3. Intercept Jobseeker (Strict job-radar-only role, no server access)
+	if b.auth.IsJobseeker(userID) {
 		b.handleJobseekerMessage(msg)
 		return
 	}
@@ -264,6 +281,12 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 	// 2. Handle incoming Documents
 	if msg.Document != nil {
 		b.handleIncomingDocument(msg)
+		return
+	}
+
+	// 2b. Handle incoming Voice & Audio
+	if msg.Voice != nil || msg.Audio != nil {
+		b.handleIncomingVoice(msg)
 		return
 	}
 
@@ -337,8 +360,91 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		case "/radar", "/jobradar":
 			b.showJobRadarMenu(msg.Chat.ID, 0)
 
+		case "/setkey":
+			if len(args) < 2 {
+				b.sendText(msg.Chat.ID, "Использование: <code>/setkey groq gsk_...</code> или <code>/setkey openai sk-...</code>")
+				return
+			}
+			provider := strings.ToLower(args[0])
+			key := strings.TrimSpace(args[1])
+			if provider == "groq" {
+				os.Setenv("GROQ_API_KEY", key)
+				_ = appendOrUpdateEnv("/opt/superbot/.env", "GROQ_API_KEY", key)
+				b.sendText(msg.Chat.ID, "✅ <b>Ключ Groq API успешно сохранен!</b>\nТеперь голосовые сообщения расшифровываются автоматически через облачный Whisper (0.3с, 0% CPU на сервере).")
+			} else if provider == "openai" {
+				os.Setenv("OPENAI_API_KEY", key)
+				_ = appendOrUpdateEnv("/opt/superbot/.env", "OPENAI_API_KEY", key)
+				b.sendText(msg.Chat.ID, "✅ <b>Ключ OpenAI API успешно сохранен!</b>\nГолосовые сообщения будут расшифровываться через Whisper в облаке.")
+			} else {
+				b.sendText(msg.Chat.ID, "Поддерживаемые провайдеры: <code>groq</code>, <code>openai</code>")
+			}
+			return
+
 		case "/help":
 			b.replyHelp(msg.Chat.ID, userID)
+
+		case "/group_setup", "/group":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
+			if isGroup {
+				b.showGroupSetupCard(msg.Chat.ID, msg.Chat.ID)
+			} else if len(args) > 0 {
+				grpID, _ := strconv.ParseInt(args[0], 10, 64)
+				b.showGroupSetupCard(msg.Chat.ID, grpID)
+			} else {
+				b.showGroupsListCard(msg.Chat.ID)
+			}
+
+		case "/groups":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
+			b.showGroupsListCard(msg.Chat.ID)
+
+		case "/user_setup":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
+			if len(args) > 0 {
+				targetID, _ := strconv.ParseInt(args[0], 10, 64)
+				b.showUserSetupCard(msg.Chat.ID, targetID)
+			} else {
+				b.replyListUsers(msg.Chat.ID)
+			}
+
+		case "/remind":
+			if len(args) < 2 {
+				b.sendText(msg.Chat.ID, "Использование: <code>/remind &lt;ЧЧ:ММ&gt; &lt;текст&gt;</code>\nПример: <code>/remind 11:00 Стендап команды</code>")
+				return
+			}
+			timeMSK := args[0]
+			remText := strings.Join(args[1:], " ")
+			parts := strings.Split(timeMSK, ":")
+			if len(parts) != 2 {
+				b.sendText(msg.Chat.ID, "❌ Укажите время в формате <code>ЧЧ:ММ</code> (по Москве).")
+				return
+			}
+			h, errH := strconv.Atoi(parts[0])
+			m, errM := strconv.Atoi(parts[1])
+			if errH != nil || errM != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+				b.sendText(msg.Chat.ID, "❌ Неверное время. Часы: 0-23, минуты: 0-59.")
+				return
+			}
+			timeFormatted := fmt.Sprintf("%02d:%02d", h, m)
+			grpTitle := msg.Chat.Title
+			if grpTitle == "" {
+				grpTitle = "Личный диалог"
+			}
+			rem, err := b.groups.AddReminder(msg.Chat.ID, grpTitle, timeFormatted, remText)
+			if err != nil {
+				b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка сохранения: %s", err.Error()))
+				return
+			}
+			b.sendText(msg.Chat.ID, fmt.Sprintf("✅ <b>Напоминание сохранено!</b>\n\n⏰ <b>Время:</b> %s МСК (каждый день)\n📝 <b>Текст:</b> %s\n🆔 <b>ID:</b> <code>%s</code>", rem.TimeMSK, html.EscapeString(rem.Text), rem.ID))
+
+		case "/reminders":
+			b.showGroupRemindersList(msg.Chat.ID, msg.Chat.ID)
 
 		case "/stats", "/status":
 			b.replyQuickStatus(msg.Chat.ID)
@@ -698,6 +804,189 @@ func (b *Bot) downloadTelegramFile(fileID, destPath string) error {
 }
 
 // ==============================================================================
+// Обработка Голосовых и Аудио (Cloud STT / Whisper)
+// ==============================================================================
+
+func (b *Bot) handleIncomingVoice(msg *IncomingMessage) {
+	var fileID string
+	var ext string
+	if msg.Voice != nil {
+		fileID = msg.Voice.FileID
+		ext = ".ogg"
+	} else if msg.Audio != nil {
+		fileID = msg.Audio.FileID
+		ext = filepath.Ext(msg.Audio.FileName)
+		if ext == "" {
+			ext = ".mp3"
+		}
+	} else {
+		return
+	}
+
+	groqKey := strings.TrimSpace(os.Getenv("GROQ_API_KEY"))
+	if groqKey == "" && b.cfg != nil {
+		groqKey = b.cfg.GroqAPIKey
+	}
+	openaiKey := strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+	if openaiKey == "" && b.cfg != nil {
+		openaiKey = b.cfg.OpenAIAPIKey
+	}
+
+	if groqKey == "" && openaiKey == "" {
+		notice := "🎙️ <b>Голосовое сообщение получено!</b>\n\n" +
+			"Бот не запускает тяжёлые нейросети локально на сервере, чтобы не нагружать CPU и RAM.\n" +
+			"Для мгновенной облачной расшифровки (через бесплатный Groq Whisper 0.3с) укажите бесплатный API-ключ:\n\n" +
+			"1. Получите ключ за 1 минуту: <a href=\"https://console.groq.com/keys\">console.groq.com</a>\n" +
+			"2. Отправьте команду в чат:\n" +
+			"<code>/setkey groq gsk_ВАШ_КЛЮЧ</code>\n\n" +
+			"<i>Нагрузка на сервер: 0% CPU и 0 МБ RAM (распознавание полностью в облаке).</i>"
+		b.sendText(msg.Chat.ID, notice)
+		return
+	}
+
+	_ = b.sendTyping(msg.Chat.ID)
+	statusMsg, _ := b.api.Send(tgbotapi.NewMessage(msg.Chat.ID, "🎙️ <i>Слушаю и расшифровываю в облаке...</i>"))
+
+	timestamp := time.Now().UnixNano()
+	localPath := fmt.Sprintf("/tmp/voice_%d%s", timestamp, ext)
+	defer os.Remove(localPath)
+
+	if err := b.downloadTelegramFile(fileID, localPath); err != nil {
+		if statusMsg.MessageID > 0 {
+			_, _ = b.api.Request(tgbotapi.NewDeleteMessage(msg.Chat.ID, statusMsg.MessageID))
+		}
+		b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка загрузки аудио: %s", html.EscapeString(err.Error())))
+		return
+	}
+
+	transcribedText, err := b.transcribeAudioCloud(localPath, groqKey, openaiKey)
+	if err != nil {
+		if statusMsg.MessageID > 0 {
+			_, _ = b.api.Request(tgbotapi.NewDeleteMessage(msg.Chat.ID, statusMsg.MessageID))
+		}
+		b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка облачной расшифровки: %s", html.EscapeString(err.Error())))
+		return
+	}
+
+	if statusMsg.MessageID > 0 {
+		_, _ = b.api.Request(tgbotapi.NewDeleteMessage(msg.Chat.ID, statusMsg.MessageID))
+	}
+
+	transcribedText = strings.TrimSpace(transcribedText)
+	if transcribedText == "" {
+		b.sendText(msg.Chat.ID, "⚠️ Не удалось разобрать слова в аудиозаписи. Попробуйте записать чётче или написать текстом.")
+		return
+	}
+
+	b.sendText(msg.Chat.ID, fmt.Sprintf("🗣 <b>«%s»</b>", html.EscapeString(transcribedText)))
+
+	var prompt strings.Builder
+	if replyCtx := getReplyContextSnippet(msg, b.api.Self.UserName); replyCtx != "" {
+		prompt.WriteString(replyCtx)
+		prompt.WriteString("\n\n")
+	}
+	prompt.WriteString(transcribedText)
+
+	b.handleAIQuery(msg.Chat.ID, msg.From.ID, prompt.String(), msg.MessageID)
+}
+
+func (b *Bot) transcribeAudioCloud(audioPath, groqKey, openaiKey string) (string, error) {
+	file, err := os.Open(audioPath)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+
+	var apiURL, apiKey, model string
+	if groqKey != "" {
+		apiURL = "https://api.groq.com/openai/v1/audio/transcriptions"
+		apiKey = groqKey
+		model = "whisper-large-v3-turbo"
+	} else {
+		apiURL = "https://api.openai.com/v1/audio/transcriptions"
+		apiKey = openaiKey
+		model = "whisper-1"
+	}
+
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+
+	part, err := writer.CreateFormFile("file", filepath.Base(audioPath))
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(part, file); err != nil {
+		return "", err
+	}
+
+	_ = writer.WriteField("model", model)
+	_ = writer.WriteField("response_format", "json")
+	if err := writer.Close(); err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequest("POST", apiURL, body)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("API вернул статус %d: %s", resp.StatusCode, string(respBytes))
+	}
+
+	var res struct {
+		Text  string `json:"text"`
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(respBytes, &res); err != nil {
+		return "", fmt.Errorf("ошибка парсинга ответа: %w", err)
+	}
+
+	if res.Error.Message != "" {
+		return "", fmt.Errorf("%s", res.Error.Message)
+	}
+
+	return res.Text, nil
+}
+
+func appendOrUpdateEnv(filePath, key, val string) error {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return os.WriteFile(filePath, []byte(key+"="+val+"\n"), 0600)
+	}
+	lines := strings.Split(string(data), "\n")
+	found := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, key+"=") {
+			lines[i] = key + "=" + val
+			found = true
+			break
+		}
+	}
+	if !found {
+		lines = append(lines, key+"="+val)
+	}
+	return os.WriteFile(filePath, []byte(strings.Join(lines, "\n")), 0600)
+}
+
+// ==============================================================================
 // Обработка CallbackQuery (Inline Кнопки)
 // ==============================================================================
 
@@ -722,13 +1011,19 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 	userID := cb.From.ID
 	msgID := cb.Message.MessageID
 
+	// Process Group & User Management Callbacks (Admin only)
+	if b.handleGroupAndUserCallbacks(cb) {
+		answerCb("", false)
+		return
+	}
+
 	if !b.auth.IsAuthorized(userID) {
 		b.sendText(chatID, "🔒 Доступ запрещен.")
 		return
 	}
 
-	// Strictly limit Jobseeker / Ardont callbacks to Job-Radar only
-	if b.auth.IsJobseeker(userID) || strings.EqualFold(cb.From.UserName, "ardont") || strings.EqualFold(cb.From.UserName, "amlv_talk") || userID == 8572963676 || userID == 1097527961 {
+	// Strictly limit Jobseeker callbacks to Job-Radar only
+	if b.auth.IsJobseeker(userID) {
 		if !strings.HasPrefix(data, "act_radar_") && !strings.HasPrefix(data, "job_filter_") && data != "menu_job_radar" {
 			answerCb("🔒 Доступ ограничен: только Job-Radar.", true)
 			return
@@ -1229,7 +1524,7 @@ func (b *Bot) getMainMenuMarkup() tgbotapi.InlineKeyboardMarkup {
 }
 
 func (b *Bot) getPersistentKeyboard(chatID int64) tgbotapi.ReplyKeyboardMarkup {
-	if b.auth.IsJobseeker(chatID) || chatID == 8572963676 || chatID == 1097527961 {
+	if b.auth.IsJobseeker(chatID) {
 		return b.getJobseekerKeyboard()
 	}
 	return b.getDefaultPersistentKeyboard()
@@ -2004,21 +2299,33 @@ func (b *Bot) replyListUsers(chatID int64) {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("👥 <b>Авторизованные пользователи (%d):</b>\n\n", len(users)))
 
+	var rows [][]tgbotapi.InlineKeyboardButton
+
 	for _, u := range users {
 		roleBadge := "👤 user"
 		if u.Role == auth.RoleAdmin {
 			roleBadge = "👑 admin"
+		} else if u.Role == auth.RoleJobseeker {
+			roleBadge = "💼 jobseeker"
 		}
 		uName := u.Username
 		if uName == "" {
-			uName = "без @username"
+			uName = fmt.Sprintf("ID %d", u.ID)
 		} else {
 			uName = "@" + uName
 		}
-		sb.WriteString(fmt.Sprintf("• <code>%d</code> | %s (%s)\n", u.ID, html.EscapeString(uName), roleBadge))
+		sb.WriteString(fmt.Sprintf("• <code>%d</code> | %s (<b>%s</b>)\n", u.ID, html.EscapeString(uName), roleBadge))
+
+		btn := tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("⚙️ Настроить %s", uName), fmt.Sprintf("btn_setup_user_%d", u.ID))
+		rows = append(rows, []tgbotapi.InlineKeyboardButton{btn})
 	}
 
-	b.sendText(chatID, sb.String())
+	msg := tgbotapi.NewMessage(chatID, sb.String())
+	msg.ParseMode = "HTML"
+	if len(rows) > 0 {
+		msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(rows...)
+	}
+	_, _ = b.api.Send(msg)
 }
 
 func (b *Bot) replyHelp(chatID, userID int64) {
@@ -2030,6 +2337,8 @@ func (b *Bot) replyHelp(chatID, userID int64) {
 	sb.WriteString("• /stats — Метрики CPU, RAM, ZRAM/Swap, Диск, Uptime\n")
 	sb.WriteString("• /services — Веб-сервисы (FileBrowser, OmniRoute, 3X-UI, IDE)\n")
 	sb.WriteString("• /mail — Проверка почты (Gmail & Mail.ru)\n")
+	sb.WriteString("• /remind &lt;ЧЧ:ММ&gt; &lt;текст&gt; — Задать напоминание для чата или группы\n")
+	sb.WriteString("• /reminders — Список активных напоминаний в чате\n")
 	sb.WriteString("• /drop_caches — Очистка неактивного кэша RAM\n")
 	sb.WriteString("• /net — Сетевая активность и интерфейсы\n")
 	sb.WriteString("• /top — Топ процессов по памяти\n")
@@ -2046,11 +2355,10 @@ func (b *Bot) replyHelp(chatID, userID int64) {
 
 	if isAdmin {
 		sb.WriteString("<b>👑 Команды администратора:</b>\n")
-		sb.WriteString("• /vpn_restart — Перезапуск x-ui и xray\n")
-		sb.WriteString("• /invite [часы] — Создать одноразовый инвайт-код\n")
-		sb.WriteString("• /adduser &lt;id&gt; [username] — Добавить ID в белый список\n")
-		sb.WriteString("• /deluser &lt;id&gt; — Отозвать доступ у пользователя\n")
-		sb.WriteString("• /users — Список всех пользователей\n")
+		sb.WriteString("• /group_setup — Интерактивная настройка доступа и прав в группе\n")
+		sb.WriteString("• /groups — Список всех подключенных групп\n")
+		sb.WriteString("• /user_setup [id] — Интерактивная настройка прав пользователя\n")
+		sb.WriteString("• /users — Список всех пользователей с кнопками настройки\n")
 		sb.WriteString("• /mode [ai|vpn|auto] — Переключение приоритетов cgroups\n\n")
 	}
 

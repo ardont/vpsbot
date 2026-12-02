@@ -149,6 +149,17 @@ func (s *Store) RemoveUser(id int64) error {
 	return s.save()
 }
 
+// GetUser returns user info if present in whitelist.
+func (s *Store) GetUser(userID int64) *User {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if u, exists := s.Users[userID]; exists {
+		return u
+	}
+	return nil
+}
+
 // ListUsers returns all currently registered users.
 func (s *Store) ListUsers() []*User {
 	s.mu.RLock()

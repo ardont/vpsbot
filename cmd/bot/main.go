@@ -57,8 +57,15 @@ func main() {
 	// 5. Initialize Local HTTP Server (:43428)
 	localServer := server.New(cfg.LocalAPIPort, cfg.TelegramAdminID, botAPI)
 
+	// 5b. Initialize Group Store (/opt/superbot/groups.json)
+	groupStore, err := auth.NewGroupStore("/opt/superbot/groups.json", cfg.TelegramAdminID)
+	if err != nil {
+		log.Fatalf("[FATAL] Failed to initialize group store: %v", err)
+	}
+	log.Printf("[Init] Group store loaded (File: /opt/superbot/groups.json)")
+
 	// 6. Initialize Telegram Router with Auth Store & Projects Manager
-	tgRouter := telegram.New(botAPI, cfg, authStore, sysMgr, cgMgr, aiClient, projMgr)
+	tgRouter := telegram.New(botAPI, cfg, authStore, sysMgr, cgMgr, aiClient, projMgr, groupStore)
 
 	// Context for graceful shutdown
 	ctx, cancel := context.WithCancel(context.Background())

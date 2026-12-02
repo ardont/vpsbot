@@ -21,6 +21,8 @@ type Config struct {
 	UsersDBPath       string
 	ProjectsDir       string
 	ProjectsDBPath    string
+	GroqAPIKey        string
+	OpenAIAPIKey      string
 }
 
 // Load loads settings from .env and environment variables.
@@ -86,6 +88,9 @@ func Load() (*Config, error) {
 		projectsDB = "/opt/superbot/projects.json"
 	}
 
+	groqKey := strings.TrimSpace(os.Getenv("GROQ_API_KEY"))
+	openaiKey := strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+
 	return &Config{
 		TelegramBotToken:  token,
 		TelegramAdminID:   adminID,
@@ -97,5 +102,7 @@ func Load() (*Config, error) {
 		UsersDBPath:       usersDB,
 		ProjectsDir:       projectsDir,
 		ProjectsDBPath:    projectsDB,
+		GroqAPIKey:        groqKey,
+		OpenAIAPIKey:      openaiKey,
 	}, nil
 }

@@ -186,18 +186,7 @@ func (b *Bot) handleRadarScanGo(chatID int64, msgID int) {
 // И зеркальная синхронизация сообщений (два аккаунта Александра Миляева)
 // ==============================================================================
 
-const (
-	JobseekerArdontID   int64 = 8572963676
-	JobseekerAmlvTalkID int64 = 1097527961
-)
-
 func (b *Bot) getJobseekerMirrorTarget(chatID int64) int64 {
-	if chatID == JobseekerArdontID {
-		return JobseekerAmlvTalkID
-	}
-	if chatID == JobseekerAmlvTalkID {
-		return JobseekerArdontID
-	}
 	return 0
 }
 
