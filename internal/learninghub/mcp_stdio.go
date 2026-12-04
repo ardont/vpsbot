@@ -31,13 +31,19 @@ type mcpError struct {
 }
 
 // RunLearningMCPStdio serves a strictly scoped stdio MCP server for Antigravity Learning (Hydrogen).
-// Participant identity is bound solely from the process environment (LEARNING_PARTICIPANT) set by Go SuperBot.
+// Uses single-participant short-lived HUB_TURN_TOKEN (never shared HUB_OPERATOR_TOKEN).
 func RunLearningMCPStdio(r io.Reader, w io.Writer) error {
 	hubURL := strings.TrimSpace(os.Getenv("HUB_BASE_URL"))
+	turnTok := strings.TrimSpace(os.Getenv("HUB_TURN_TOKEN"))
 	opTok := strings.TrimSpace(os.Getenv("HUB_OPERATOR_TOKEN"))
 	participant := strings.TrimSpace(os.Getenv("LEARNING_PARTICIPANT"))
 
-	cli := NewClient(hubURL, opTok)
+	var cli *Client
+	if turnTok != "" {
+		cli = NewTurnClient(hubURL, turnTok)
+	} else {
+		cli = NewClient(hubURL, opTok)
+	}
 
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -130,9 +136,9 @@ func mcpToolSpecs() []map[string]any {
 		}
 	}
 	return []map[string]any{
-		t("hub_get_context", "Get the verified participant's compact Learning Hub context (goals, open tasks, schedule, proposals, cloud requests, reports).", map[string]any{}, nil),
-		t("hub_search", "Search competencies, materials, GitHub mirror files, issues, PRs, and trusted reports.", map[string]any{
-			"query": map[string]any{"type": "string", "description": "Search query (1-200 chars), e.g. #12, ML-REG-002, or topic"},
+		t("hub_get_context", "Get the verified participant's compact Learning Hub context (goals, open tasks, approved plans, handbook progress, onboarding, schedule, proposals, cloud requests, reports).", map[string]any{}, nil),
+		t("hub_search", "Search handbooks (knowledge/handbooks.md), curriculum docs, competencies, materials, GitHub mirror files, issues, PRs, and trusted reports.", map[string]any{
+			"query": map[string]any{"type": "string", "description": "Search query (1-200 chars), e.g. Python 2.2, YH-PYTHON-2-2, #12, ML-REG-002"},
 		}, []string{"query"}),
 		t("hub_get_report", "Get exact original ChatGPT report JSON by 64-hex report SHA-256.", map[string]any{
 			"report_id": map[string]any{"type": "string"},
@@ -142,53 +148,66 @@ func mcpToolSpecs() []map[string]any {
 			"participants": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			"minutes":      map[string]any{"type": "integer"},
 		}, []string{"participants"}),
-		t("hub_request_cloud", "Queue a new analysis request for cloud ChatGPT (requires explicit participant confirmation).", map[string]any{
-			"type":                     map[string]any{"type": "string", "enum": []string{"participant_question", "research_topic", "analyze_course", "analyze_lecture", "select_exercises", "analyze_vacancy", "compare_work", "knowledge_check"}},
-			"goal":                     map[string]any{"type": "string"},
-			"source_links":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			"constraints":              map[string]any{"type": "string"},
-			"completion":               map[string]any{"type": "string"},
-			"priority":                 map[string]any{"type": "string", "enum": []string{"normal", "high"}},
-			"confirmed_by_participant": map[string]any{"type": "boolean"},
-		}, []string{"type", "goal", "confirmed_by_participant"}),
-		t("hub_material_intake", "Add an HTTPS study material and queue analysis (requires explicit participant confirmation).", map[string]any{
-			"title":                    map[string]any{"type": "string"},
-			"url":                      map[string]any{"type": "string"},
-			"kind":                     map[string]any{"type": "string", "enum": []string{"repository", "course", "lecture", "pdf", "text", "notebook", "exercise", "article", "book", "notes"}},
-			"author":                   map[string]any{"type": "string"},
-			"source_version":           map[string]any{"type": "string"},
-			"skills":                   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			"confirmed_by_participant": map[string]any{"type": "boolean"},
-		}, []string{"title", "url", "kind", "confirmed_by_participant"}),
-		t("hub_report_reassess", "Request reassessment of an existing report.", map[string]any{
+		t("hub_mark_progress", "Record self-reported completion of a handbook paragraph or study topic privately (does NOT alter L0-L5 competency levels or approved plans).", map[string]any{
+			"topic_id":        map[string]any{"type": "string", "description": "Topic/handbook ID e.g. YH-PYTHON-2-2"},
+			"title":           map[string]any{"type": "string", "description": "Paragraph or topic title"},
+			"source":          map[string]any{"type": "string", "description": "Source e.g. yandex-python, hse-ml, sql-academy"},
+			"url":             map[string]any{"type": "string", "description": "Exact HTTPS link from knowledge/handbooks.md if known"},
+			"part":            map[string]any{"type": "string", "enum": []string{"theory", "practice", "both"}},
+			"status":          map[string]any{"type": "string", "enum": []string{"completed", "in_progress", "needs_review"}},
+			"proof_type":      map[string]any{"type": "string", "enum": []string{"self_reported", "screenshot", "link"}},
+			"solved_problems": map[string]any{"type": "string"},
+			"statement":       map[string]any{"type": "string", "description": "Exact summary of what the participant completed or struggled with"},
+		}, []string{"title", "statement"}),
+		t("hub_save_onboarding", "Save private onboarding answers and previously completed handbook chapters (does NOT alter L0-L5 levels or publish to GitHub).", map[string]any{
+			"goals":              map[string]any{"type": "string"},
+			"target_timing":      map[string]any{"type": "string"},
+			"interests":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"weekly_hours":       map[string]any{"type": "integer"},
+			"timezone":           map[string]any{"type": "string"},
+			"schedule_notes":     map[string]any{"type": "string"},
+			"completed_chapters": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"constraints":        map[string]any{"type": "string"},
+			"preferred_format":   map[string]any{"type": "string"},
+			"reminder_cadence":   map[string]any{"type": "string"},
+		}, []string{"goals"}),
+		t("hub_request_cloud", "Stage a new analysis request for cloud ChatGPT (server verifies confirmation via Telegram button before publishing).", map[string]any{
+			"type":         map[string]any{"type": "string", "enum": []string{"participant_question", "research_topic", "analyze_course", "analyze_lecture", "select_exercises", "analyze_vacancy", "compare_work", "knowledge_check"}},
+			"goal":         map[string]any{"type": "string"},
+			"source_links": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"constraints":  map[string]any{"type": "string"},
+			"completion":   map[string]any{"type": "string"},
+			"priority":     map[string]any{"type": "string", "enum": []string{"normal", "high"}},
+		}, []string{"type", "goal"}),
+		t("hub_material_intake", "Stage an HTTPS study material for addition (server verifies confirmation via Telegram button).", map[string]any{
+			"title":          map[string]any{"type": "string"},
+			"url":            map[string]any{"type": "string"},
+			"kind":           map[string]any{"type": "string", "enum": []string{"repository", "course", "lecture", "pdf", "text", "notebook", "exercise", "article", "book", "notes"}},
+			"author":         map[string]any{"type": "string"},
+			"source_version": map[string]any{"type": "string"},
+			"skills":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		}, []string{"title", "url", "kind"}),
+		t("hub_report_reassess", "Stage a reassessment request for an existing report (server verifies confirmation via Telegram button).", map[string]any{
 			"report_id": map[string]any{"type": "string"},
 			"reason":    map[string]any{"type": "string"},
 		}, []string{"report_id", "reason"}),
-		t("hub_submit_work", "Submit a PR or HTTPS artifact for an assigned issue.", map[string]any{
+		t("hub_submit_work", "Stage a PR or HTTPS artifact submission for an assigned issue (server verifies confirmation via Telegram button).", map[string]any{
 			"issue":    map[string]any{"type": "integer"},
 			"revision": map[string]any{"type": "string"},
 			"url":      map[string]any{"type": "string"},
 			"summary":  map[string]any{"type": "string"},
 		}, []string{"issue", "revision", "url"}),
-		t("hub_update_profile", "Update participant goals, weekly hours, or priorities (requires confirmation).", map[string]any{
+		t("hub_update_profile", "Stage participant goals, weekly hours, or priorities update (server verifies confirmation via Telegram button).", map[string]any{
 			"weekly_hours":        map[string]any{"type": "integer"},
 			"career_goals":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			"personal_priorities": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			"confirmed":           map[string]any{"type": "boolean"},
-		}, []string{"confirmed"}),
-		t("hub_approve_plan", "Approve or reject a pending plan proposal.", map[string]any{
+		}, []string{"weekly_hours"}),
+		t("hub_approve_plan", "Stage approval or rejection of a pending plan proposal (server verifies confirmation via Telegram button).", map[string]any{
 			"id":       map[string]any{"type": "string"},
 			"digest":   map[string]any{"type": "string"},
-			"decision": map[string]any{"type": "string", "enum": []string{"approve", "reject"}},
+			"decision": map[string]any{"type": "string", "enum": []string{"approve", "decline"}},
 			"reason":   map[string]any{"type": "string"},
 		}, []string{"id", "digest", "decision"}),
-		t("hub_operator_actions", "Fetch pending quiz questions from Hub.", map[string]any{}, nil),
-		t("hub_submit_quiz", "Record quiz completion result.", map[string]any{
-			"issue":    map[string]any{"type": "integer"},
-			"revision": map[string]any{"type": "string"},
-			"passed":   map[string]any{"type": "boolean"},
-			"summary":  map[string]any{"type": "string"},
-		}, []string{"issue", "revision", "passed", "summary"}),
 	}
 }
 
@@ -231,23 +250,31 @@ func execMCPTool(ctx context.Context, cli *Client, participant, name, rawArgs st
 		var a map[string]any
 		_ = json.Unmarshal([]byte(rawArgs), &a)
 		out, err = cli.SuggestSlots(ctx, a)
-	case "hub_request_cloud":
-		var a struct {
-			Type                   string   `json:"type"`
-			Goal                   string   `json:"goal"`
-			SourceLinks            []string `json:"source_links"`
-			Constraints            string   `json:"constraints"`
-			Completion             string   `json:"completion"`
-			Priority               string   `json:"priority"`
-			ConfirmedByParticipant bool     `json:"confirmed_by_participant"`
-		}
+	case "hub_mark_progress":
+		var a map[string]any
 		if e := json.Unmarshal([]byte(rawArgs), &a); e != nil {
 			return `{"error":"invalid arguments"}`, true
 		}
-		if !a.ConfirmedByParticipant {
-			return `{"error":"confirmation_required","message":"Ask the participant to confirm before publishing request to private study GitHub."}`, true
+		out, err = cli.CommandParticipant(ctx, participant, "progress", NewIdempotencyKey("prog"), a)
+	case "hub_save_onboarding":
+		var a map[string]any
+		if e := json.Unmarshal([]byte(rawArgs), &a); e != nil {
+			return `{"error":"invalid arguments"}`, true
 		}
-		out, err = cli.CommandParticipant(ctx, participant, "cloud_request", NewIdempotencyKey("cloudreq"), map[string]any{
+		out, err = cli.CommandParticipant(ctx, participant, "onboarding", NewIdempotencyKey("onb"), a)
+	case "hub_request_cloud":
+		var a struct {
+			Type        string   `json:"type"`
+			Goal        string   `json:"goal"`
+			SourceLinks []string `json:"source_links"`
+			Constraints string   `json:"constraints"`
+			Completion  string   `json:"completion"`
+			Priority    string   `json:"priority"`
+		}
+		if e := json.Unmarshal([]byte(rawArgs), &a); e != nil || strings.TrimSpace(a.Goal) == "" {
+			return `{"error":"invalid arguments"}`, true
+		}
+		return stagePendingAction("cloud_request", "Запрос в ChatGPT: "+a.Goal, map[string]any{
 			"type":            a.Type,
 			"goal":            a.Goal,
 			"source_links":    a.SourceLinks,
@@ -258,21 +285,17 @@ func execMCPTool(ctx context.Context, cli *Client, participant, name, rawArgs st
 		})
 	case "hub_material_intake":
 		var a struct {
-			Title                  string   `json:"title"`
-			URL                    string   `json:"url"`
-			Kind                   string   `json:"kind"`
-			Author                 string   `json:"author"`
-			SourceVersion          string   `json:"source_version"`
-			Skills                 []string `json:"skills"`
-			ConfirmedByParticipant bool     `json:"confirmed_by_participant"`
+			Title         string   `json:"title"`
+			URL           string   `json:"url"`
+			Kind          string   `json:"kind"`
+			Author        string   `json:"author"`
+			SourceVersion string   `json:"source_version"`
+			Skills        []string `json:"skills"`
 		}
-		if e := json.Unmarshal([]byte(rawArgs), &a); e != nil {
+		if e := json.Unmarshal([]byte(rawArgs), &a); e != nil || strings.TrimSpace(a.Title) == "" || strings.TrimSpace(a.URL) == "" {
 			return `{"error":"invalid arguments"}`, true
 		}
-		if !a.ConfirmedByParticipant {
-			return `{"error":"confirmation_required","message":"Ask the participant to confirm before adding study material."}`, true
-		}
-		out, err = cli.CommandParticipant(ctx, participant, "material_intake", NewIdempotencyKey("mat"), map[string]any{
+		return stagePendingAction("material_intake", fmt.Sprintf("Добавить материал: %s (%s)", a.Title, a.Kind), map[string]any{
 			"title":           a.Title,
 			"url":             a.URL,
 			"kind":            a.Kind,
@@ -286,32 +309,36 @@ func execMCPTool(ctx context.Context, cli *Client, participant, name, rawArgs st
 			ReportID string `json:"report_id"`
 			Reason   string `json:"reason"`
 		}
-		if e := json.Unmarshal([]byte(rawArgs), &a); e != nil {
+		if e := json.Unmarshal([]byte(rawArgs), &a); e != nil || strings.TrimSpace(a.ReportID) == "" {
 			return `{"error":"invalid arguments"}`, true
 		}
-		out, err = cli.CommandParticipant(ctx, participant, "report_reassess", NewIdempotencyKey("reassess"), map[string]any{
+		return stagePendingAction("report_reassess", "Пересмотр отчёта "+a.ReportID, map[string]any{
 			"report_id":       a.ReportID,
 			"reason":          a.Reason,
 			"share_with_work": true,
 		})
 	case "hub_submit_work":
 		var a map[string]any
-		_ = json.Unmarshal([]byte(rawArgs), &a)
-		out, err = cli.CommandParticipant(ctx, participant, "submission", NewIdempotencyKey("sub"), a)
+		if e := json.Unmarshal([]byte(rawArgs), &a); e != nil {
+			return `{"error":"invalid arguments"}`, true
+		}
+		return stagePendingAction("submission", fmt.Sprintf("Сдать работу по #%v", a["issue"]), a)
 	case "hub_update_profile":
 		var a map[string]any
-		_ = json.Unmarshal([]byte(rawArgs), &a)
-		out, err = cli.CommandParticipant(ctx, participant, "profile", NewIdempotencyKey("prof"), a)
+		if e := json.Unmarshal([]byte(rawArgs), &a); e != nil {
+			return `{"error":"invalid arguments"}`, true
+		}
+		a["confirmed"] = true
+		return stagePendingAction("profile", "Обновить учебный профиль (часы/цели)", a)
 	case "hub_approve_plan":
 		var a map[string]any
-		_ = json.Unmarshal([]byte(rawArgs), &a)
-		out, err = cli.CommandParticipant(ctx, participant, "approval", NewIdempotencyKey("appr"), a)
-	case "hub_operator_actions":
-		out, err = cli.GetOperatorActions(ctx)
-	case "hub_submit_quiz":
-		var a map[string]any
-		_ = json.Unmarshal([]byte(rawArgs), &a)
-		out, err = cli.CommandOperator(ctx, "quiz", NewIdempotencyKey("quiz"), a)
+		if e := json.Unmarshal([]byte(rawArgs), &a); e != nil {
+			return `{"error":"invalid arguments"}`, true
+		}
+		if a["decision"] == "reject" {
+			a["decision"] = "decline"
+		}
+		return stagePendingAction("approval", fmt.Sprintf("Решение по плану (%v)", a["decision"]), a)
 	default:
 		return fmt.Sprintf(`{"error":"unknown tool %s"}`, name), true
 	}
@@ -324,4 +351,36 @@ func execMCPTool(ctx context.Context, cli *Client, participant, name, rawArgs st
 		return string(out[:24000]), false
 	}
 	return string(out), false
+}
+
+// PendingAction represents a staged side-effecting Hub command awaiting server-side user button confirmation in Telegram.
+type PendingAction struct {
+	Command string         `json:"command"`
+	Summary string         `json:"summary"`
+	Payload map[string]any `json:"payload"`
+}
+
+func stagePendingAction(command, summary string, payload map[string]any) (string, bool) {
+	pendingPath := strings.TrimSpace(os.Getenv("HYDROGEN_PENDING_FILE"))
+	if pendingPath == "" {
+		return `{"error":"confirmation_channel_unavailable","message":"Подтверждение на сервере недоступно; используйте меню Telegram для этого действия."}`, true
+	}
+	entry := PendingAction{
+		Command: command,
+		Summary: summary,
+		Payload: payload,
+	}
+	line, err := json.Marshal(entry)
+	if err != nil {
+		return `{"error":"marshal_failed"}`, true
+	}
+	f, err := os.OpenFile(pendingPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return `{"error":"stage_failed"}`, true
+	}
+	defer f.Close()
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		return `{"error":"stage_write_failed"}`, true
+	}
+	return `{"status":"pending_server_confirmation","message":"Подготовлено для подтверждения участником в Telegram. Кратко объясни суть действия и попроси нажать кнопку подтверждения под твоим ответом."}`, false
 }

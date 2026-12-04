@@ -272,6 +272,12 @@ func (s *Store) RedeemInvite(code string, userID int64, username string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if prev, ok := s.Users[userID]; ok && prev != nil {
+		if prev.Role == RoleLearner || prev.Role == RoleJobseeker || prev.Role == RoleAdmin {
+			return fmt.Errorf("для роли %s активация обычного инвайта запрещена", prev.Role)
+		}
+	}
+
 	inv, exists := s.Invites[code]
 	if !exists {
 		return fmt.Errorf("инвайт-код не найден или уже использован")

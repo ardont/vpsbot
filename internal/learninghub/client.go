@@ -25,18 +25,29 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("Learning Hub HTTP %d: %s", e.Status, e.Message)
 }
 
-// Client is the narrow Bot Operator HTTP client for DS Learning Hub.
+// Client is the narrow Bot Operator or single-turn Learner HTTP client for DS Learning Hub.
 type Client struct {
 	baseURL       string
 	operatorToken string
+	scopedTurn    bool
 	http          *http.Client
 }
 
-// NewClient initializes a Learning Hub client.
+// NewClient initializes a Bot Operator Learning Hub client.
 func NewClient(baseURL, operatorToken string) *Client {
 	return &Client{
 		baseURL:       strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		operatorToken: strings.TrimSpace(operatorToken),
+		http:          &http.Client{Timeout: 15 * time.Second},
+	}
+}
+
+// NewTurnClient initializes a strictly single-participant short-lived client (no Bot Operator header or privileges).
+func NewTurnClient(baseURL, turnToken string) *Client {
+	return &Client{
+		baseURL:       strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		operatorToken: strings.TrimSpace(turnToken),
+		scopedTurn:    true,
 		http:          &http.Client{Timeout: 15 * time.Second},
 	}
 }
@@ -98,7 +109,7 @@ func (c *Client) doJSON(ctx context.Context, method, path, participantLogin, ide
 		if rawBody != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		if participantLogin != "" {
+		if participantLogin != "" && !c.scopedTurn {
 			req.Header.Set("X-Learning-Participant", participantLogin)
 		}
 		if idempotencyKey != "" {
@@ -216,4 +227,28 @@ func (c *Client) CreateLoginLink(ctx context.Context, participantLogin string) (
 		return nil, err
 	}
 	return &out, nil
+}
+
+// CreateTurnToken mints a short-lived single-participant bearer token so Hydrogen/MCP never receives HUB_OPERATOR_TOKEN.
+func (c *Client) CreateTurnToken(ctx context.Context, participantLogin string, ttlSeconds int) (string, error) {
+	if strings.TrimSpace(participantLogin) == "" {
+		return "", errors.New("участник не привязан к GitHub-логину")
+	}
+	if ttlSeconds <= 0 {
+		ttlSeconds = 180
+	}
+	raw, err := c.doJSON(ctx, http.MethodPost, "/api/operator/turn_token", participantLogin, "", map[string]any{
+		"login":       participantLogin,
+		"ttl_seconds": ttlSeconds,
+	})
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || strings.TrimSpace(out.Token) == "" {
+		return "", errors.New("Hub не вернул одноразовый токен хода")
+	}
+	return out.Token, nil
 }

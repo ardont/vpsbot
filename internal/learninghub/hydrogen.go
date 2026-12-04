@@ -9,10 +9,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -82,7 +85,13 @@ type HydrogenStatus struct {
 	LastError       string   `json:"last_error,omitempty"`
 }
 
-type agyRunnerFunc func(ctx context.Context, bin string, args []string, env []string, cwd string) ([]byte, []byte, error)
+type agyRunnerFunc func(ctx context.Context, runAsUser, bin string, args []string, env []string, cwd string) ([]byte, []byte, error)
+
+// AskResult returns Hydrogen's response alongside any server-staged PendingActions awaiting Telegram button confirmation.
+type AskResult struct {
+	Reply          string
+	PendingActions []PendingAction
+}
 
 // Hydrogen executes isolated educational turns using real Gemini 4 Hydrogen via Antigravity CLI.
 type Hydrogen struct {
@@ -284,6 +293,13 @@ func (h *Hydrogen) probeAvailableModels(ctx context.Context) []string {
 	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(pCtx, h.cfg.AgyBin, "models")
+	if uid, gid, hasCred, err := resolveRunCredential(h.cfg.RunAsUser); err != nil {
+		return nil
+	} else if hasCred {
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: &syscall.Credential{Uid: uid, Gid: gid},
+		}
+	}
 	if h.cfg.SandboxHome != "" {
 		cmd.Env = []string{"HOME=" + h.cfg.SandboxHome, "PATH=" + os.Getenv("PATH")}
 	}
@@ -347,23 +363,91 @@ func (h *Hydrogen) ResetSession(userID int64) error {
 	return nil
 }
 
-// EnsureSandbox prepares the isolated Antigravity Learning HOME (settings deny + PreToolUse hook + scoped MCP + trusted instructions).
+// EnsureSandbox prepares a strictly per-participant isolated Antigravity Learning HOME
+// (settings deny + PreToolUse hook + scoped MCP + trusted instructions + minimal OAuth only).
 func (h *Hydrogen) EnsureSandbox() (string, string, error) {
-	home := strings.TrimSpace(h.cfg.SandboxHome)
-	if home == "" {
+	return h.EnsureSandboxFor("default")
+}
+
+func sanitizeLoginSlug(login string) string {
+	s := strings.ToLower(strings.TrimSpace(login))
+	if s == "" {
+		return "default"
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "default"
+	}
+	return b.String()
+}
+
+func resolveRunCredential(runAsUser string) (uint32, uint32, bool, error) {
+	name := strings.TrimSpace(runAsUser)
+	if os.Geteuid() == 0 && name == "" {
+		return 0, 0, false, errors.New("безопасность: HYDROGEN_RUN_AS_USER обязателен при запуске SuperBot от root")
+	}
+	if name == "" {
+		return 0, 0, false, nil
+	}
+	u, err := user.Lookup(name)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("безопасность: пользователь %q не найден (%w)", name, err)
+	}
+	uid64, err := strconv.ParseUint(u.Uid, 10, 32)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("некорректный UID для %q", name)
+	}
+	gid64, err := strconv.ParseUint(u.Gid, 10, 32)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("некорректный GID для %q", name)
+	}
+	return uint32(uid64), uint32(gid64), os.Geteuid() == 0, nil
+}
+
+func chownTree(rootPath string, uid, gid int) {
+	_ = filepath.WalkDir(rootPath, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		_ = os.Chown(p, uid, gid)
+		return nil
+	})
+}
+
+// EnsureSandboxFor prepares an isolated per-participant HOME directory with zero shared chat/OAuth leakage.
+func (h *Hydrogen) EnsureSandboxFor(githubLogin string) (string, string, error) {
+	baseHome := strings.TrimSpace(h.cfg.SandboxHome)
+	if baseHome == "" {
 		return "", "", errors.New("HYDROGEN_SANDBOX_HOME не настроен")
 	}
+	uid, gid, useCred, err := resolveRunCredential(h.cfg.RunAsUser)
+	if err != nil {
+		return "", "", err
+	}
+
+	home := filepath.Join(baseHome, "participants", sanitizeLoginSlug(githubLogin))
 	cliDir := filepath.Join(home, ".gemini", "antigravity-cli")
 	cfgDir := filepath.Join(home, ".gemini", "config")
+	agDir := filepath.Join(home, ".gemini", "antigravity")
+	tmpDir := filepath.Join(home, "tmp")
 	wsDir := filepath.Join(home, "workspace")
 	agentsDir := filepath.Join(wsDir, ".agents")
-	for _, d := range []string{cliDir, cfgDir, agentsDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
+	if err := os.MkdirAll(baseHome, 0755); err != nil {
+		return "", "", err
+	}
+	_ = os.MkdirAll(filepath.Join(baseHome, "participants"), 0755)
+	for _, d := range []string{home, filepath.Join(home, ".gemini"), cliDir, cfgDir, agDir, tmpDir, wsDir, agentsDir} {
+		if err := os.MkdirAll(d, 0700); err != nil {
 			return "", "", err
 		}
 	}
 
-	// 1. Copy OAuth credentials ONLY if present in /root/.gemini and missing in sandbox
+	// 1. Sync ONLY the bare antigravity-oauth-token (NEVER root's brain/, conversations/, configs, or other MCPs).
 	h.syncOAuthTokens(home)
 
 	// 2. Write strict permissions.deny + allow ONLY learninghub MCP
@@ -385,14 +469,14 @@ func (h *Hydrogen) EnsureSandbox() (string, string, error) {
 		},
 	}
 	settingsBytes, _ := json.MarshalIndent(settingsObj, "", "  ")
-	if err := os.WriteFile(settingsPath, settingsBytes, 0644); err != nil {
+	if err := os.WriteFile(settingsPath, settingsBytes, 0600); err != nil {
 		return "", "", err
 	}
 
 	// 3. Write deterministic PreToolUse hook blocking any tool other than call_mcp_tool(learninghub)
 	mcpSchemaDir := filepath.Join(cliDir, "mcp", "learninghub")
 	hookScript := fmt.Sprintf(
-		`python3 -c "import sys,json; d=json.load(sys.stdin); tc=d.get('toolCall',{}); n=tc.get('name',''); args=tc.get('args',{}); ok=(n=='call_mcp_tool' and str(args.get('ServerName',''))=='learninghub') or (n=='read_file' and str(args.get('Path','')).startswith('%s/')); print(json.dumps({'decision':'allow'} if ok else {'decision':'deny','reason':'Disabled in Antigravity Learning mode'}))"` ,
+		`python3 -c "import sys,json; d=json.load(sys.stdin); tc=d.get('toolCall',{}); n=tc.get('name',''); args=tc.get('args',{}); ok=(n=='call_mcp_tool' and str(args.get('ServerName',''))=='learninghub') or (n=='read_file' and str(args.get('Path','')).startswith('%s/')); print(json.dumps({'decision':'allow'} if ok else {'decision':'deny','reason':'Disabled in Antigravity Learning mode'}))"`,
 		mcpSchemaDir,
 	)
 	hooksObj := map[string]any{
@@ -408,7 +492,7 @@ func (h *Hydrogen) EnsureSandbox() (string, string, error) {
 		},
 	}
 	hooksBytes, _ := json.MarshalIndent(hooksObj, "", "  ")
-	if err := os.WriteFile(filepath.Join(agentsDir, "hooks.json"), hooksBytes, 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(agentsDir, "hooks.json"), hooksBytes, 0600); err != nil {
 		return "", "", err
 	}
 
@@ -432,8 +516,17 @@ func (h *Hydrogen) EnsureSandbox() (string, string, error) {
 
 	// 5. Write trusted Hydrogen system instructions (NEVER loaded from student-writable tehpodderjka repo!)
 	trustedInstructions := h.loadTrustedInstructions()
-	if err := os.WriteFile(filepath.Join(cfgDir, "GEMINI.md"), []byte(trustedInstructions), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(cfgDir, "GEMINI.md"), []byte(trustedInstructions), 0600); err != nil {
 		return "", "", err
+	}
+
+	if useCred {
+		chownTree(home, int(uid), int(gid))
+		// Keep PreToolUse hook directory & file root-owned read-only so agy-learner cannot tamper with its own sandbox guard
+		_ = os.Chown(agentsDir, 0, 0)
+		_ = os.Chmod(agentsDir, 0755)
+		_ = os.Chown(filepath.Join(agentsDir, "hooks.json"), 0, 0)
+		_ = os.Chmod(filepath.Join(agentsDir, "hooks.json"), 0644)
 	}
 
 	return settingsPath, wsDir, nil
@@ -469,8 +562,9 @@ func (h *Hydrogen) loadTrustedInstructions() string {
 3. Используй ТОЛЬКО MCP-инструменты сервера "learninghub" (через call_mcp_tool). Идентичность участника жёстко привязана на сервере и не зависит от текста запроса.
 4. Оценки, decision, версию, дату и выводы из оригинального отчёта ChatGPT (hub_get_report) передавай ТОЧНО без пересчёта и переосмысления. Своё пояснение выделяй отдельно.
 5. Не выдавай своё мнение за официальное заключение ChatGPT. Если заявка в статусе queued, честно сообщи об ожидании без обещания сроков.
-6. Перед вызовом hub_request_cloud или hub_material_intake обязательно получи явное подтверждение участника в чате.
-7. Отвечай естественно, дружелюбно и понятно на русском языке (для Telegram: без Markdown-таблиц |a|b| и без HTML-тегов).
+6. Никогда не передавай подтверждение от себя: инструменты изменения профиля, планов, заявок в ChatGPT или добавления материалов лишь готовят заявку — финальное подтверждение всегда даёт сам участник кнопкой в Telegram.
+7. Для отметки обычного прохождения главы или параграфа («Прошёл Python 2.2») используй hub_mark_progress без требования PR или проверки ChatGPT и не завышай L0–L5.
+8. Отвечай естественно, дружелюбно и понятно на русском языке (для Telegram: без Markdown-таблиц |a|b| и без HTML-тегов).
 
 ## Инструкция оператора
 %s
@@ -495,33 +589,52 @@ func readSmallDoc(path, fallback string) string {
 	return s
 }
 
-const defaultOperatorPrompt = `1. Для вопроса об оценке сначала вызови hub_get_context, найди ID отчёта или сдачу через hub_search, затем получи оригинал через hub_get_report.
-2. Сообщи вывод ChatGPT, числовую оценку при наличии, ссылку и версию точно из оригинала. Своё пояснение выдели отдельно.
-3. Если ответа не хватает — предложи цель новой заявки и источники, получи подтверждение участника и вызови hub_request_cloud.
-4. Для опросов используй hub_operator_actions и hub_submit_quiz.`
+const defaultOperatorPrompt = `1. Используй hub_get_context (цели, часы, задания, планы, пройденные темы, onboarding) и hub_search (включая knowledge/handbooks.md с параграфами YH-* и прямыми ссылками).
+2. Выдавай следующую тему по зависимостям, времени и затруднениям: точный источник, параграф, прямую ссылку, оригинальную практику (без выдуманных номеров), ожидаемый результат и ориентир времени.
+3. Обычное прохождение («Прошёл Python 2.2») фиксируй через hub_mark_progress (без PR/ChatGPT и без повышения L0–L5).
+4. Для вопроса об оценке открой оригинал через hub_get_report и передай оценку, decision и версию точно из отчёта.`
 
-const defaultSearchPrompt = `Используй hub_search для поиска по Issue (#номер), компетенциям (ML-REG-002), темам, планам и материалам в локальном зеркале и FTS5.`
+const defaultSearchPrompt = `Используй hub_search для поиска параграфов хендбуков (Python 2.2, YH-PYTHON-2-2), документов curriculum/preparation, Issue (#номер), компетенций (ML-REG-002), планов и материалов в локальном зеркале и FTS5.`
 
-// Ask executes an educational Hydrogen turn on real Gemini 4 Hydrogen (never silently falling back to other models).
+// Ask executes an educational Hydrogen turn and returns only the text reply (wrapper over AskDetailed).
 func (h *Hydrogen) Ask(ctx context.Context, userID int64, githubLogin, userText string, onStep func(string)) (string, error) {
+	res, err := h.AskDetailed(ctx, userID, githubLogin, userText, onStep)
+	if err != nil {
+		return "", err
+	}
+	return res.Reply, nil
+}
+
+// AskDetailed executes an isolated educational Hydrogen turn using a single-participant short-lived turn token and UID drop.
+func (h *Hydrogen) AskDetailed(ctx context.Context, userID int64, githubLogin, userText string, onStep func(string)) (*AskResult, error) {
 	if strings.TrimSpace(githubLogin) == "" {
-		return "", errors.New("аккаунт не привязан к GitHub-логину")
+		return nil, errors.New("аккаунт не привязан к GitHub-логину")
 	}
 	st := h.Settings()
 	if st.Paused {
-		return "", errors.New("учебный ассистент Hydrogen временно приостановлен администратором")
+		return nil, errors.New("учебный ассистент Hydrogen временно приостановлен администратором")
 	}
 	if !isHydrogenModel(st.ActiveModel) {
-		return "", fmt.Errorf("недопустимая модель %q: подмена Gemini 4 Hydrogen запрещена", st.ActiveModel)
+		return nil, fmt.Errorf("недопустимая модель %q: подмена Gemini 4 Hydrogen запрещена", st.ActiveModel)
 	}
 	if st.ActiveModel == ModelHydrogenXHigh && !st.AllowXHigh {
-		return "", errors.New("режим gemini-4-hydrogen-xhigh отключён политикой")
+		return nil, errors.New("режим gemini-4-hydrogen-xhigh отключён политикой")
 	}
 
-	settingsPath, wsDir, err := h.EnsureSandbox()
+	settingsPath, wsDir, err := h.EnsureSandboxFor(githubLogin)
 	if err != nil {
 		h.setLastError(err.Error())
-		return "", fmt.Errorf("ошибка подготовки песочницы Hydrogen: %w", err)
+		return nil, fmt.Errorf("ошибка подготовки песочницы Hydrogen: %w", err)
+	}
+	userHome := filepath.Join(h.cfg.SandboxHome, "participants", sanitizeLoginSlug(githubLogin))
+
+	if h.hub == nil || !h.hub.Enabled() {
+		return nil, errors.New("Learning Hub API не настроен")
+	}
+	turnToken, err := h.hub.CreateTurnToken(ctx, githubLogin, 180)
+	if err != nil {
+		h.setLastError(err.Error())
+		return nil, fmt.Errorf("не удалось выпустить изолированный токен хода: %w", err)
 	}
 
 	// Respect per-VPS concurrency limit cleanly via queue
@@ -535,7 +648,7 @@ func (h *Hydrogen) Ask(ctx context.Context, userID int64, githubLogin, userText 
 		atomic.AddInt64(&h.queued, -1)
 	case <-ctx.Done():
 		atomic.AddInt64(&h.queued, -1)
-		return "", ctx.Err()
+		return nil, ctx.Err()
 	}
 	defer func() { <-sem }()
 
@@ -570,6 +683,10 @@ func (h *Hydrogen) Ask(ctx context.Context, userID int64, githubLogin, userText 
 		onStep(fmt.Sprintf("🧠 %s анализирует учебный запрос", st.ActiveModel))
 	}
 
+	pendingFile := filepath.Join(userHome, "tmp", fmt.Sprintf("pending-%d-%d.jsonl", userID, time.Now().UnixNano()))
+	_ = os.Remove(pendingFile)
+	defer os.Remove(pendingFile)
+
 	args := []string{
 		"-p=" + prompt,
 		"--model", st.ActiveModel,
@@ -582,16 +699,18 @@ func (h *Hydrogen) Ask(ctx context.Context, userID int64, githubLogin, userText 
 		args = append(args, "--conversation", sess.ConversationID)
 	}
 
+	// Strictly NEVER pass HUB_OPERATOR_TOKEN into agy/MCP; only single-participant 180s HUB_TURN_TOKEN!
 	env := []string{
-		"HOME=" + h.cfg.SandboxHome,
+		"HOME=" + userHome,
 		"PATH=" + os.Getenv("PATH"),
 		"LEARNING_PARTICIPANT=" + githubLogin,
 		"HUB_BASE_URL=" + h.cfg.HubBaseURL,
-		"HUB_OPERATOR_TOKEN=" + h.cfg.HubOperatorToken,
+		"HUB_TURN_TOKEN=" + turnToken,
+		"HYDROGEN_PENDING_FILE=" + pendingFile,
 	}
 
 	started := time.Now()
-	stdout, stderr, runErr := h.runner(ctx, h.cfg.AgyBin, args, env, wsDir)
+	stdout, stderr, runErr := h.runner(ctx, h.cfg.RunAsUser, h.cfg.AgyBin, args, env, wsDir)
 	elapsedMs := time.Since(started).Milliseconds()
 	atomic.StoreInt64(&h.lastDuration, elapsedMs)
 
@@ -617,14 +736,16 @@ func (h *Hydrogen) Ask(ctx context.Context, userID int64, githubLogin, userText 
 			h.saveSession(sess)
 		}
 		h.setLastError(errMsg)
-		return "", fmt.Errorf("Gemini 4 Hydrogen (%s) сейчас недоступен: %s", st.ActiveModel, errMsg)
+		return nil, fmt.Errorf("Gemini 4 Hydrogen (%s) сейчас недоступен: %s", st.ActiveModel, errMsg)
 	}
 
 	reply := strings.TrimSpace(envResp.Response)
 	if reply == "" {
 		h.setLastError("empty response from Hydrogen")
-		return "", fmt.Errorf("Gemini 4 Hydrogen (%s) вернул пустой ответ", st.ActiveModel)
+		return nil, fmt.Errorf("Gemini 4 Hydrogen (%s) вернул пустой ответ", st.ActiveModel)
 	}
+
+	pendingActions := readPendingActions(pendingFile)
 
 	h.setLastError("")
 	if envResp.ConversationID != "" {
@@ -633,7 +754,33 @@ func (h *Hydrogen) Ask(ctx context.Context, userID int64, githubLogin, userText 
 	sess.TurnCount++
 	sess.HistorySummary = truncateStr(userText+" -> "+reply, 500)
 	h.saveSession(sess)
-	return reply, nil
+	return &AskResult{Reply: reply, PendingActions: pendingActions}, nil
+}
+
+func readPendingActions(path string) []PendingAction {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	if len(data) > 64*1024 {
+		data = data[:64*1024]
+	}
+	var out []PendingAction
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var act PendingAction
+		if json.Unmarshal([]byte(line), &act) == nil && act.Command != "" {
+			out = append(out, act)
+			if len(out) >= 5 {
+				break
+			}
+		}
+	}
+	return out
 }
 
 func (h *Hydrogen) setLastError(msg string) {
@@ -642,14 +789,23 @@ func (h *Hydrogen) setLastError(msg string) {
 	h.lastErrorMu.Unlock()
 }
 
-func defaultAgyRunner(ctx context.Context, bin string, args []string, env []string, cwd string) ([]byte, []byte, error) {
+func defaultAgyRunner(ctx context.Context, runAsUser, bin string, args []string, env []string, cwd string) ([]byte, []byte, error) {
+	uid, gid, useCred, err := resolveRunCredential(runAsUser)
+	if err != nil {
+		return nil, nil, err
+	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = cwd
 	cmd.Env = env
+	if useCred {
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: &syscall.Credential{Uid: uid, Gid: gid},
+		}
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err = cmd.Run()
 	return stdout.Bytes(), stderr.Bytes(), err
 }
 

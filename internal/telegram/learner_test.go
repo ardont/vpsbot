@@ -14,6 +14,7 @@ import (
 	"vpsbot/internal/auth"
 	"vpsbot/internal/cgroups"
 	"vpsbot/internal/config"
+	"vpsbot/internal/learninghub"
 	"vpsbot/internal/projects"
 	"vpsbot/internal/sysinfo"
 )
@@ -57,6 +58,8 @@ func newTestBot(t *testing.T, agyCalled *int32, tgReplies *[]string, mu *sync.Mu
 			_, _ = w.Write([]byte(`{"results":[{"id":"ML-REG-002","kind":"competency","title":"MSE","excerpt":"test"}]}`))
 		case "/api/context":
 			_, _ = w.Write([]byte(`{"participant":"` + r.Header.Get("X-Learning-Participant") + `","goals":["DS"],"priorities":[],"assignments":[]}`))
+		case "/api/command/cloud_request":
+			_, _ = w.Write([]byte(`{"ok":true,"target":"req123"}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -168,7 +171,7 @@ func TestLearnerStrictlyIsolatedFromAntigravityAndServer(t *testing.T) {
 	}
 
 	// Allowed learner menu & search commands must work cleanly via Hub API without LLM
-	for _, txt := range []string{"📅 Сегодня", "📝 Задания", "/search ML-REG-002"} {
+	for _, txt := range []string{"📅 Сегодня", "🗺 Мой Roadmap", "📎 Прикрепить результат", "/search ML-REG-002"} {
 		b.handleMessage(&IncomingMessage{
 			Message: tgbotapi.Message{
 				Chat: &tgbotapi.Chat{ID: learnerID, Type: "private"},
@@ -178,15 +181,43 @@ func TestLearnerStrictlyIsolatedFromAntigravityAndServer(t *testing.T) {
 		})
 	}
 
+	// Cross-user server confirmation nonce MUST be rejected
+	nonce := b.registerPendingAction(learnerID, "violettanesterova", learninghub.PendingAction{
+		Command: "cloud_request",
+		Summary: "Запрос в ChatGPT",
+		Payload: map[string]any{"type": "participant_question", "goal": "test"},
+	})
+	otherID := int64(100003)
+	b.handleCallback(&tgbotapi.CallbackQuery{
+		ID:      "cb-hijack",
+		From:    &tgbotapi.User{ID: otherID},
+		Data:    "learn_p_ok:" + nonce,
+		Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: otherID}, MessageID: 12},
+	})
+	// Nonce must still remain usable ONLY for its owner (violettanesterova)
+	b.handleCallback(&tgbotapi.CallbackQuery{
+		ID:      "cb-owner",
+		From:    &tgbotapi.User{ID: learnerID},
+		Data:    "learn_p_ok:" + nonce,
+		Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: learnerID}, MessageID: 13},
+	})
+
 	mu.Lock()
 	defer mu.Unlock()
 	foundSearch := false
+	foundConfirm := false
 	for _, r := range replies {
 		if strings.Contains(r, "ML-REG-002") {
 			foundSearch = true
 		}
+		if strings.Contains(r, "Подтверждено и сохранено") {
+			foundConfirm = true
+		}
 	}
 	if !foundSearch {
 		t.Fatalf("expected learner /search result, got replies: %v", replies)
+	}
+	if !foundConfirm {
+		t.Fatalf("expected owner server confirmation to succeed after rejecting hijack attempt, got replies: %v", replies)
 	}
 }

@@ -112,5 +112,17 @@ func TestAuthStore_LearnerBindingsPreserveAdmin(t *testing.T) {
 	if !s2.IsLearner(learnerID) || s2.IsAdmin(learnerID) || s2.GetGitHubLogin(learnerID) != "violettanesterova" {
 		t.Fatalf("expected learner violettanesterova isolated, got learner=%v admin=%v login=%q", s2.IsLearner(learnerID), s2.IsAdmin(learnerID), s2.GetGitHubLogin(learnerID))
 	}
+
+	// RedeemInvite MUST NEVER elevate RoleLearner to RoleUser or wipe GitHubLogin
+	invCode, err := s2.GenerateInvite(adminID, 1*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.RedeemInvite(invCode, learnerID, "violetta_escalate"); err == nil {
+		t.Fatal("expected RedeemInvite to reject privilege escalation for RoleLearner")
+	}
+	if !s2.IsLearner(learnerID) || s2.GetGitHubLogin(learnerID) != "violettanesterova" {
+		t.Fatalf("expected learner role and github_login unchanged after rejected RedeemInvite")
+	}
 }
 

@@ -45,9 +45,10 @@ type Bot struct {
 	hydrogen        *learninghub.Hydrogen
 	deliveries      *learninghub.DeliveryJournal
 	learnPrefs      *learninghub.PrefsStore
-	learnStateMu    sync.Mutex
-	learnInputs     map[int64]*learnerPromptState
-	learnPending    map[int64]map[string]string
+	learnStateMu        sync.Mutex
+	learnInputs         map[int64]*learnerPromptState
+	learnPending        map[int64]map[string]string
+	learnPendingActions map[string]*pendingHubAction
 	adminReportRefs map[string][2]string
 	adminModeMu     sync.RWMutex
 	adminMode       map[int64]string
