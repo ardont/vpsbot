@@ -16,6 +16,33 @@ import (
 func (b *Bot) getAdminPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
 	keyboard := tgbotapi.NewReplyKeyboard(
 		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("📂 Проекты"),
+			tgbotapi.NewKeyboardButton("📬 Почта"),
+			tgbotapi.NewKeyboardButton("📊 Статус"),
+		),
+		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("📦 Бэкап"),
+			tgbotapi.NewKeyboardButton("⚡ Приоритеты"),
+			tgbotapi.NewKeyboardButton("🛡 Защита"),
+		),
+		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("🧹 Очистить RAM"),
+			tgbotapi.NewKeyboardButton("🔄 Новый диалог"),
+			tgbotapi.NewKeyboardButton("⚙️ Меню"),
+		),
+		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("🎓 Обучение"),
+			tgbotapi.NewKeyboardButton("🖥 Сервер"),
+		),
+	)
+	keyboard.ResizeKeyboard = true
+	keyboard.InputFieldPlaceholder = "Задача Antigravity Engineer или управление..."
+	return keyboard
+}
+
+func (b *Bot) getAdminLearningCabinetKeyboard() tgbotapi.ReplyKeyboardMarkup {
+	keyboard := tgbotapi.NewReplyKeyboard(
+		tgbotapi.NewKeyboardButtonRow(
 			tgbotapi.NewKeyboardButton("🎓 Моё обучение"),
 			tgbotapi.NewKeyboardButton("👥 Управление обучением"),
 		),
@@ -24,12 +51,11 @@ func (b *Bot) getAdminPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
 			tgbotapi.NewKeyboardButton("🌐 Дашборд"),
 		),
 		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("🖥 Сервер"),
-			tgbotapi.NewKeyboardButton("🛠 Antigravity"),
+			tgbotapi.NewKeyboardButton("⬅️ Вернуться в SuperBot"),
 		),
 	)
 	keyboard.ResizeKeyboard = true
-	keyboard.InputFieldPlaceholder = "Задача Antigravity Engineer или управление..."
+	keyboard.InputFieldPlaceholder = "Учебный кабинет администратора..."
 	return keyboard
 }
 
@@ -75,10 +101,21 @@ func (b *Bot) handleAdminLearningCallback(cb *tgbotapi.CallbackQuery, answerCb f
 		b.sendText(chatID, "📌 <b>Назначение задания:</b>\nОтправьте команду:\n<code>/hub_assign &lt;Issue&gt; &lt;github_login&gt; &lt;Название&gt;</code>")
 	case data == "adm_learn_proposals":
 		b.showAdminProposals(chatID)
+	case data == "adm_learn_skills":
+		b.showAdminCompetencies(chatID)
+	case data == "adm_learn_priorities":
+		b.showAdminPriorities(chatID)
+	case data == "adm_learn_library":
+		b.showLearnerSearchResultForAdmin(chatID, "курс")
 	case data == "adm_aicc_menu":
 		b.showAIControlCenter(chatID, msgID)
 	case data == "adm_aicc_queue":
 		b.showAdminCloudQueue(chatID)
+	case data == "adm_aicc_confirm_help":
+		b.checkIncomingReportsForAdmin(context.Background())
+		b.sendText(chatID, "✅ <b>Подтверждение отчётов:</b>\nПроверены входящие отчёты в <code>reports/incoming/</code>. Если есть новые, карточки с кнопками подтверждения уже отправлены в этот чат; также они доступны в веб-дашборде.")
+	case data == "adm_aicc_errors":
+		b.showAICCErrors(chatID)
 	case data == "adm_aicc_sync":
 		b.runAdminHubSync(chatID)
 	case data == "adm_aicc_hydrogen":
@@ -146,37 +183,49 @@ func (b *Bot) handleAdminLearningCallback(cb *tgbotapi.CallbackQuery, answerCb f
 }
 
 func (b *Bot) showAdminLearningManagement(chatID int64, msgID int) {
-	text := "👥 <b>Управление обучением DS Learning Hub</b>\n\nУправление участниками, привязками, заданиями, планами и успеваемостью:"
+	text := "👥 <b>Управление обучением DS Learning Hub</b>\n\nУправление участниками, прогрессом, компетенциями, планами, приоритетами, библиотекой и GitHub:"
 	markup := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("👤 Участники и привязки", "adm_learn_members"),
-			tgbotapi.NewInlineKeyboardButtonData("🛡 Роли SuperBot", "menu_users"),
+			tgbotapi.NewInlineKeyboardButtonData("📊 Общий прогресс", "adm_learn_progress"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🗺 Карта компетенций", "adm_learn_skills"),
 			tgbotapi.NewInlineKeyboardButtonData("📌 Назначить задание", "adm_learn_assign"),
-			tgbotapi.NewInlineKeyboardButtonData("🤝 Планы и согласования", "adm_learn_proposals"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("📊 Общая успеваемость", "adm_learn_progress"),
-			tgbotapi.NewInlineKeyboardButtonData("🔙 Главное меню", "menu_main"),
+			tgbotapi.NewInlineKeyboardButtonData("🤝 Планы и согласования", "adm_learn_proposals"),
+			tgbotapi.NewInlineKeyboardButtonData("🎯 Приоритеты", "adm_learn_priorities"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("📚 Библиотека", "adm_learn_library"),
+			tgbotapi.NewInlineKeyboardButtonData("🔄 Синхронизация GitHub", "adm_aicc_sync"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🛡 Роли SuperBot", "menu_users"),
+			tgbotapi.NewInlineKeyboardButtonData("⬅️ Назад в SuperBot", "menu_main"),
 		),
 	)
 	b.editOrSendHTML(chatID, msgID, text, markup)
 }
 
 func (b *Bot) showAIControlCenter(chatID int64, msgID int) {
-	text := "🤖 <b>AI Control Center</b>\n\nУправление очередью ChatGPT, импортом отчётов, зеркалом GitHub и учебным Hydrogen (Gemini 4):"
+	text := "🤖 <b>AI Control Center</b>\n\nУправление Hydrogen (Gemini 4), очередью ChatGPT Work, подтверждением отчётов, политикой моделей и ошибками:"
 	markup := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("🧠 Hydrogen (Gemini 4)", "adm_aicc_hydrogen"),
 			tgbotapi.NewInlineKeyboardButtonData("☁️ Очередь ChatGPT", "adm_aicc_queue"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🔄 Синхронизировать GitHub", "adm_aicc_sync"),
-			tgbotapi.NewInlineKeyboardButtonData("📜 Политика моделей", "adm_aicc_policy"),
+			tgbotapi.NewInlineKeyboardButtonData("✅ Подтверждение отчётов", "adm_aicc_confirm_help"),
+			tgbotapi.NewInlineKeyboardButtonData("📜 Настройки моделей", "adm_aicc_policy"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🔙 Главное меню", "menu_main"),
+			tgbotapi.NewInlineKeyboardButtonData("⚠️ Ошибки и синк", "adm_aicc_errors"),
+			tgbotapi.NewInlineKeyboardButtonData("🔄 Синхронизировать GitHub", "adm_aicc_sync"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("⬅️ Назад в SuperBot", "menu_main"),
 		),
 	)
 	b.editOrSendHTML(chatID, msgID, text, markup)
@@ -348,6 +397,100 @@ func (b *Bot) showAdminProposals(chatID int64) {
 	b.sendText(chatID, sb.String())
 }
 
+func (b *Bot) showAdminCompetencies(chatID int64) {
+	if b.hubAdmin == nil || !b.hubAdmin.Enabled() {
+		b.sendText(chatID, "⚠️ HUB_BOOTSTRAP_TOKEN не настроен.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	raw, err := b.hubAdmin.Dashboard(ctx)
+	if err != nil {
+		b.sendText(chatID, fmt.Sprintf("⚠️ %s", html.EscapeString(err.Error())))
+		return
+	}
+	var dash struct {
+		Competencies []struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+			Track string `json:"track"`
+		} `json:"competencies"`
+	}
+	_ = json.Unmarshal(raw, &dash)
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("🗺 <b>Действующая карта компетенций (%d):</b>\n\n", len(dash.Competencies)))
+	for i, c := range dash.Competencies {
+		if i >= 12 {
+			sb.WriteString(fmt.Sprintf("• …и ещё %d (полный граф — в веб-дашборде)\n", len(dash.Competencies)-12))
+			break
+		}
+		sb.WriteString(fmt.Sprintf("• <code>%s</code> — %s (<i>%s</i>)\n", html.EscapeString(c.ID), html.EscapeString(c.Title), html.EscapeString(c.Track)))
+	}
+	b.sendText(chatID, sb.String())
+}
+
+func (b *Bot) showAdminPriorities(chatID int64) {
+	ghLogin := b.auth.GetGitHubLogin(b.cfg.TelegramAdminID)
+	if ghLogin == "" {
+		ghLogin = "ardont"
+	}
+	b.showLearnerRank(chatID, ghLogin)
+}
+
+func (b *Bot) showLearnerSearchResultForAdmin(chatID int64, q string) {
+	ghLogin := b.auth.GetGitHubLogin(b.cfg.TelegramAdminID)
+	if ghLogin == "" {
+		ghLogin = "ardont"
+	}
+	b.sendLearnerSearch(chatID, ghLogin, q)
+}
+
+func (b *Bot) showAICCErrors(chatID int64) {
+	var sb strings.Builder
+	sb.WriteString("⚠️ <b>Журнал ошибок и состояния AI/Hub:</b>\n\n")
+	if b.hydrogen != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		st := b.hydrogen.Status(ctx)
+		cancel()
+		hErr := "нет"
+		if st.LastError != "" {
+			hErr = st.LastError
+		}
+		sb.WriteString("• <b>Hydrogen:</b> " + html.EscapeString(hErr) + "\n")
+	}
+	if b.hubAdmin != nil && b.hubAdmin.Enabled() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		raw, err := b.hubAdmin.Dashboard(ctx)
+		cancel()
+		if err != nil {
+			sb.WriteString("• <b>Hub API:</b> " + html.EscapeString(err.Error()) + "\n")
+		} else {
+			var dash struct {
+				Sync struct {
+					Error string `json:"error"`
+				} `json:"sync"`
+				Search struct {
+					LastError *struct {
+						Message string `json:"message"`
+					} `json:"last_error"`
+				} `json:"search"`
+			}
+			_ = json.Unmarshal(raw, &dash)
+			syncErr := "нет"
+			if dash.Sync.Error != "" {
+				syncErr = dash.Sync.Error
+			}
+			idxErr := "нет"
+			if dash.Search.LastError != nil && dash.Search.LastError.Message != "" {
+				idxErr = dash.Search.LastError.Message
+			}
+			sb.WriteString("• <b>GitHub Sync:</b> " + html.EscapeString(syncErr) + "\n")
+			sb.WriteString("• <b>FTS5 Mirror:</b> " + html.EscapeString(idxErr) + "\n")
+		}
+	}
+	b.sendText(chatID, sb.String())
+}
+
 func (b *Bot) showAdminCloudQueue(chatID int64) {
 	if b.hubAdmin == nil || !b.hubAdmin.Enabled() {
 		b.sendText(chatID, "⚠️ HUB_BOOTSTRAP_TOKEN не настроен.")
@@ -473,6 +616,24 @@ func (b *Bot) startLearningWorkers(ctx context.Context) {
 			if b.hubAdmin != nil && b.hubAdmin.Enabled() && b.cfg.GitHubStudyToken != "" && time.Since(lastReportCheck) >= 5*time.Minute {
 				lastReportCheck = time.Now()
 				b.checkIncomingReportsForAdmin(ctx)
+			}
+
+			// Weekly priority review (Sundays 18:00 MSK) and monthly map review (1st day 10:00 MSK) — single unified worker, zero extra daemons
+			if b.deliveries != nil && b.cfg.TelegramAdminID > 0 {
+				if nowMSK.Weekday() == time.Sunday && nowMSK.Hour() == 18 {
+					weekKey := nowMSK.Format("2006-W01")
+					if !b.deliveries.HasDelivered("weekly-prio-"+weekKey, b.cfg.TelegramAdminID, "program_cadence") {
+						b.deliveries.MarkDelivered("weekly-prio-"+weekKey, b.cfg.TelegramAdminID, "program_cadence")
+						b.sendText(b.cfg.TelegramAdminID, "🎯 <b>Еженедельный анализ приоритетов DS Learning Hub</b>\nПроверьте актуальные приоритеты в разделе «👥 Управление обучением» → «🎯 Приоритеты» или отправьте заявку в ChatGPT Work; изменения применяются только после согласования участниками.")
+					}
+				}
+				if nowMSK.Day() == 1 && nowMSK.Hour() == 10 {
+					monthKey := nowMSK.Format("2006-01")
+					if !b.deliveries.HasDelivered("monthly-map-"+monthKey, b.cfg.TelegramAdminID, "program_cadence") {
+						b.deliveries.MarkDelivered("monthly-map-"+monthKey, b.cfg.TelegramAdminID, "program_cadence")
+						b.sendText(b.cfg.TelegramAdminID, "🗺 <b>Ежемесячный обзор карты компетенций DS Learning Hub</b>\nПора пересмотреть предложения по развитию карты компетенций в разделе «👥 Управление обучением» → «🗺 Карта компетенций». Изменения вступают в силу только после утверждения.")
+					}
+				}
 			}
 		}
 	}

@@ -252,3 +252,15 @@ func (c *Client) CreateTurnToken(ctx context.Context, participantLogin string, t
 	}
 	return out.Token, nil
 }
+
+// RevokeTurnToken immediately invalidates a single-turn bearer token after agy finishes.
+func (c *Client) RevokeTurnToken(ctx context.Context, turnToken string) {
+	if strings.TrimSpace(turnToken) == "" || !c.Enabled() {
+		return
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, _ = c.doJSON(rCtx, http.MethodPost, "/api/operator/revoke_turn_token", "", "", map[string]string{
+		"token": turnToken,
+	})
+}

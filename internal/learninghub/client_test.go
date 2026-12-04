@@ -157,15 +157,15 @@ func TestHydrogenModelPolicySandboxAndIsolation(t *testing.T) {
 	if !strings.Contains(reply, "Gemini 4 Hydrogen") {
 		t.Fatalf("unexpected reply: %q", reply)
 	}
-	if len(seenRunAs) == 0 || seenRunAs[0] != "nobody" {
-		t.Fatalf("expected RunAsUser forwarded to runner, got %v", seenRunAs)
+	if len(seenRunAs) == 0 || (seenRunAs[0] != "nobody" && seenRunAs[0] != "agy-l-violettanesterova") {
+		t.Fatalf("expected isolated RunAsUser forwarded to runner, got %v", seenRunAs)
 	}
 
 	// Verify per-participant sandbox files (deny rules + PreToolUse hook + scoped MCP)
 	vHome := filepath.Join(sandbox, "participants", "violettanesterova")
-	settingsData, err := os.ReadFile(filepath.Join(vHome, ".gemini", "antigravity-cli", "settings.json"))
+	settingsData, err := os.ReadFile(filepath.Join(vHome, ".gemini", "config", "settings.json"))
 	if err != nil || !strings.Contains(string(settingsData), "command(*)") {
-		t.Fatalf("expected deny command(*) in per-user settings.json, got %v %s", err, string(settingsData))
+		t.Fatalf("expected deny command(*) in root-owned config/settings.json, got %v %s", err, string(settingsData))
 	}
 	hooksData, err := os.ReadFile(filepath.Join(vHome, "workspace", ".agents", "hooks.json"))
 	if err != nil || !strings.Contains(string(hooksData), "PreToolUse") {
@@ -256,7 +256,7 @@ func TestLearningMCPStdioBindsTurnTokenAndStagesConfirmations(t *testing.T) {
 			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hub_request_cloud","arguments":{"type":"participant_question","goal":"Проверить тест","confirmed_by_participant":true}}}` + "\n",
 	)
 	var out bytes.Buffer
-	if err := RunLearningMCPStdio(in, &out); err != nil {
+	if err := serveLearningMCPStdio(in, &out); err != nil {
 		t.Fatalf("MCP stdio failed: %v", err)
 	}
 	if !strings.Contains(out.String(), `zaharoleynikov1`) {
@@ -291,19 +291,51 @@ func TestDefaultAgyRunnerDropsRootUID(t *testing.T) {
 		RunAsUser:   "nobody",
 	}, NewClient("http://127.0.0.1:0", "op-secret"))
 
+	expectedRunner := "nobody"
+	if _, _, _, uErr := resolveParticipantCredential("", "violettanesterova"); uErr == nil {
+		expectedRunner = "agy-l-violettanesterova"
+	}
+
 	_, wsDir, err := h.EnsureSandboxFor("violettanesterova")
 	if err != nil {
 		t.Fatalf("EnsureSandboxFor failed: %v", err)
 	}
-	stdout, stderr, err := defaultAgyRunner(context.Background(), "nobody", "/usr/bin/id", []string{"-u"}, []string{"PATH=/usr/bin:/bin"}, wsDir)
+	stdout, stderr, err := defaultAgyRunner(context.Background(), expectedRunner, "/usr/bin/id", []string{"-u"}, []string{"PATH=/usr/bin:/bin"}, wsDir)
 	if err != nil {
-		t.Fatalf("defaultAgyRunner failed as nobody: %v stderr=%s", err, string(stderr))
+		t.Fatalf("defaultAgyRunner failed as %s: %v stderr=%s", expectedRunner, err, string(stderr))
 	}
 	got := strings.TrimSpace(string(stdout))
 	if got == "0" || got == "" {
 		t.Fatalf("SECURITY VIOLATION: child process still ran as UID %q", got)
 	}
+	// Cross-user isolation: another OS user MUST be denied entry to violettanesterova's wsDir (0750 root:agy-l-violettanesterova)
+	if expectedRunner == "agy-l-violettanesterova" {
+		if _, _, crossErr := defaultAgyRunner(context.Background(), "nobody", "/usr/bin/id", []string{"-u"}, []string{"PATH=/usr/bin:/bin"}, wsDir); crossErr == nil {
+			t.Fatal("SECURITY VIOLATION: different OS UID entered violettanesterova sandbox wsDir!")
+		}
+	}
 	if _, _, err := defaultAgyRunner(context.Background(), "", "/usr/bin/id", []string{"-u"}, []string{"PATH=/usr/bin:/bin"}, wsDir); err == nil {
 		t.Fatal("expected fail-closed error when parent is root and RunAsUser is empty")
+	}
+	if _, _, _, err := resolveParticipantCredential("root", ""); err == nil {
+		t.Fatal("SECURITY VIOLATION: UID 0 root must always be rejected for learning agent")
+	}
+
+	// Verify RunLearningMCPStdio refuses UID 0
+	if err := RunLearningMCPStdio(strings.NewReader(""), &bytes.Buffer{}); err == nil {
+		t.Fatal("SECURITY VIOLATION: RunLearningMCPStdio must refuse UID 0")
+	}
+
+	// Verify root-owned immutable parent dirs & symlink attack rejection
+	hooksPath := filepath.Join(wsDir, ".agents", "hooks.json")
+	info, err := os.Lstat(hooksPath)
+	if err != nil || info.Mode().Perm() != 0640 {
+		t.Fatalf("expected root-owned 0640 hooks.json, got err=%v mode=%v", err, info.Mode().Perm())
+	}
+	settingsPath := filepath.Join(filepath.Dir(wsDir), ".gemini", "config", "settings.json")
+	_ = os.Remove(settingsPath)
+	_ = os.Symlink("/etc/passwd", settingsPath)
+	if _, _, err := h.EnsureSandboxFor("violettanesterova"); err == nil {
+		t.Fatal("SECURITY VIOLATION: EnsureSandboxFor must fail closed when a managed config path is replaced with a symlink")
 	}
 }

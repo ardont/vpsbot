@@ -147,8 +147,15 @@ func TestLearnerStrictlyIsolatedFromAntigravityAndServer(t *testing.T) {
 		t.Fatalf("Antigravity Engineer was called %d times by RoleLearner!", agyCalled)
 	}
 
-	// Verify Admin explicit mode switch between learning and engineer
+	// Verify Admin explicit cabinet -> learning -> engineer mode switch
 	adminID := int64(100001)
+	b.handleMessage(&IncomingMessage{
+		Message: tgbotapi.Message{
+			Chat: &tgbotapi.Chat{ID: adminID, Type: "private"},
+			From: &tgbotapi.User{ID: adminID, UserName: "ardont"},
+			Text: "🎓 Обучение",
+		},
+	})
 	b.handleMessage(&IncomingMessage{
 		Message: tgbotapi.Message{
 			Chat: &tgbotapi.Chat{ID: adminID, Type: "private"},
@@ -163,7 +170,7 @@ func TestLearnerStrictlyIsolatedFromAntigravityAndServer(t *testing.T) {
 		Message: tgbotapi.Message{
 			Chat: &tgbotapi.Chat{ID: adminID, Type: "private"},
 			From: &tgbotapi.User{ID: adminID, UserName: "ardont"},
-			Text: "🛠 Antigravity",
+			Text: "⬅️ Вернуться в SuperBot",
 		},
 	})
 	if b.isAdminLearningMode(adminID) {

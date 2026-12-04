@@ -290,18 +290,26 @@ func (h *Hydrogen) probeAvailableModels(ctx context.Context) []string {
 	if _, err := os.Stat(h.cfg.AgyBin); err != nil {
 		return nil
 	}
+	probeHome := h.cfg.SandboxHome
+	runnerCredUser := ""
+	if h.cfg.SandboxHome != "" {
+		if _, _, err := h.EnsureSandboxFor("ardont"); err == nil {
+			probeHome = filepath.Join(h.cfg.SandboxHome, "participants", "ardont")
+			runnerCredUser = "ardont"
+		}
+	}
 	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(pCtx, h.cfg.AgyBin, "models")
-	if uid, gid, hasCred, err := resolveRunCredential(h.cfg.RunAsUser); err != nil {
+	if uid, gid, hasCred, err := resolveParticipantCredential(h.cfg.RunAsUser, runnerCredUser); err != nil {
 		return nil
 	} else if hasCred {
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Credential: &syscall.Credential{Uid: uid, Gid: gid},
 		}
 	}
-	if h.cfg.SandboxHome != "" {
-		cmd.Env = []string{"HOME=" + h.cfg.SandboxHome, "PATH=" + os.Getenv("PATH")}
+	if probeHome != "" {
+		cmd.Env = []string{"HOME=" + probeHome, "PATH=" + os.Getenv("PATH")}
 	}
 	out, err := cmd.Output()
 	if err != nil {
@@ -387,71 +395,201 @@ func sanitizeLoginSlug(login string) string {
 }
 
 func resolveRunCredential(runAsUser string) (uint32, uint32, bool, error) {
-	name := strings.TrimSpace(runAsUser)
-	if os.Geteuid() == 0 && name == "" {
-		return 0, 0, false, errors.New("безопасность: HYDROGEN_RUN_AS_USER обязателен при запуске SuperBot от root")
+	return resolveParticipantCredential(runAsUser, "")
+}
+
+// resolveParticipantCredential enforces strict non-root OS UID/GID separation.
+// Prefers per-participant OS account "agy-l-<slug>" if present, falling back to runAsUser.
+// Explicitly forbids UID 0 or GID 0 at all times.
+func resolveParticipantCredential(runAsUser, githubLogin string) (uint32, uint32, bool, error) {
+	slug := sanitizeLoginSlug(githubLogin)
+	candidates := []string{}
+	if githubLogin != "" && slug != "" && slug != "default" {
+		perUser := "agy-l-" + slug
+		if len(perUser) > 32 {
+			perUser = perUser[:32]
+		}
+		candidates = append(candidates, perUser)
 	}
-	if name == "" {
+	if trimmed := strings.TrimSpace(runAsUser); trimmed != "" {
+		candidates = append(candidates, trimmed)
+	}
+	if len(candidates) == 0 {
+		if os.Geteuid() == 0 {
+			return 0, 0, false, errors.New("безопасность: HYDROGEN_RUN_AS_USER обязателен при запуске SuperBot от root (UID 0 запрещён)")
+		}
 		return 0, 0, false, nil
 	}
-	u, err := user.Lookup(name)
-	if err != nil {
-		return 0, 0, false, fmt.Errorf("безопасность: пользователь %q не найден (%w)", name, err)
+
+	var u *user.User
+	var lookupErr error
+	for _, name := range candidates {
+		u, lookupErr = user.Lookup(name)
+		if lookupErr == nil && u != nil {
+			break
+		}
+	}
+	if u == nil {
+		return 0, 0, false, fmt.Errorf("безопасность: непривилегированный пользователь (%v) не найден (%w)", candidates, lookupErr)
 	}
 	uid64, err := strconv.ParseUint(u.Uid, 10, 32)
 	if err != nil {
-		return 0, 0, false, fmt.Errorf("некорректный UID для %q", name)
+		return 0, 0, false, fmt.Errorf("некорректный UID для %q", u.Username)
 	}
 	gid64, err := strconv.ParseUint(u.Gid, 10, 32)
 	if err != nil {
-		return 0, 0, false, fmt.Errorf("некорректный GID для %q", name)
+		return 0, 0, false, fmt.Errorf("некорректный GID для %q", u.Username)
+	}
+	if uid64 == 0 || gid64 == 0 {
+		return 0, 0, false, fmt.Errorf("безопасность: UID 0 / GID 0 (%s) явно запрещён для учебного агента", u.Username)
 	}
 	return uint32(uid64), uint32(gid64), os.Geteuid() == 0, nil
 }
 
-func chownTree(rootPath string, uid, gid int) {
-	_ = filepath.WalkDir(rootPath, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
+// noFollowEnsureDir verifies no symlinks along path (relative to rootBoundary) and sets mode/owner without following symlinks.
+func noFollowEnsureDir(dir string, mode os.FileMode, ownerUID, ownerGID int) error {
+	clean := filepath.Clean(dir)
+	fi, err := os.Lstat(clean)
+	if err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Errorf("безопасность: небезопасный путь/симлинк в %s", clean)
 		}
-		_ = os.Chown(p, uid, gid)
-		return nil
-	})
+	} else if os.IsNotExist(err) {
+		parent := filepath.Dir(clean)
+		if parent != clean && parent != "/" {
+			// Ensure parent exists cleanly
+			if _, pErr := os.Lstat(parent); os.IsNotExist(pErr) {
+				if err := os.MkdirAll(parent, 0755); err != nil {
+					return err
+				}
+			}
+		}
+		if err := os.Mkdir(clean, mode); err != nil && !os.IsExist(err) {
+			return err
+		}
+		fi, err = os.Lstat(clean)
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Errorf("безопасность: обнаружен симлинк при создании %s", clean)
+		}
+	} else {
+		return err
+	}
+	if err := os.Chmod(clean, mode); err != nil {
+		return err
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Lchown(clean, ownerUID, ownerGID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// EnsureSandboxFor prepares an isolated per-participant HOME directory with zero shared chat/OAuth leakage.
+// noFollowWriteFile writes a file strictly using O_NOFOLLOW so a compromised child user can never swap targets via symlinks.
+func noFollowWriteFile(path string, data []byte, mode os.FileMode, ownerUID, ownerGID int) error {
+	clean := filepath.Clean(path)
+	if fi, err := os.Lstat(clean); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("безопасность: отказ записи в симлинк %s", clean)
+		}
+	}
+	fd, err := syscall.Open(clean, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_TRUNC|syscall.O_NOFOLLOW, uint32(mode))
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), clean)
+	_, writeErr := f.Write(data)
+	chmodErr := f.Chmod(mode)
+	var chownErr error
+	if os.Geteuid() == 0 {
+		chownErr = f.Chown(ownerUID, ownerGID)
+	}
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if chmodErr != nil {
+		return chmodErr
+	}
+	if chownErr != nil {
+		return chownErr
+	}
+	return closeErr
+}
+
+// EnsureSandboxFor prepares a strictly OS-isolated per-participant HOME directory with immutable root-owned config/hooks and zero symlink races.
 func (h *Hydrogen) EnsureSandboxFor(githubLogin string) (string, string, error) {
 	baseHome := strings.TrimSpace(h.cfg.SandboxHome)
 	if baseHome == "" {
 		return "", "", errors.New("HYDROGEN_SANDBOX_HOME не настроен")
 	}
-	uid, gid, useCred, err := resolveRunCredential(h.cfg.RunAsUser)
+	uid, gid, useCred, err := resolveParticipantCredential(h.cfg.RunAsUser, githubLogin)
 	if err != nil {
 		return "", "", err
 	}
+	runtimeUID, runtimeGID := os.Getuid(), os.Getgid()
+	if useCred {
+		runtimeUID, runtimeGID = int(uid), int(gid)
+	}
+	cfgOwnerUID, cfgOwnerGID := 0, runtimeGID
+	if os.Geteuid() != 0 {
+		cfgOwnerUID = runtimeUID
+	}
 
-	home := filepath.Join(baseHome, "participants", sanitizeLoginSlug(githubLogin))
-	cliDir := filepath.Join(home, ".gemini", "antigravity-cli")
-	cfgDir := filepath.Join(home, ".gemini", "config")
-	agDir := filepath.Join(home, ".gemini", "antigravity")
+	partParent := filepath.Join(baseHome, "participants")
+	home := filepath.Join(partParent, sanitizeLoginSlug(githubLogin))
+	gemDir := filepath.Join(home, ".gemini")
+	cliDir := filepath.Join(gemDir, "antigravity-cli")
+	cfgDir := filepath.Join(gemDir, "config")
+	agDir := filepath.Join(gemDir, "antigravity")
 	tmpDir := filepath.Join(home, "tmp")
+	cacheDir := filepath.Join(home, ".cache")
+	xdgCfgDir := filepath.Join(home, ".config")
+	localShare := filepath.Join(home, ".local", "share")
 	wsDir := filepath.Join(home, "workspace")
 	agentsDir := filepath.Join(wsDir, ".agents")
-	if err := os.MkdirAll(baseHome, 0755); err != nil {
+
+	// Root-owned non-writable hierarchy holding GEMINI.md, settings.json, mcp_config.json, and hooks.json
+	if err := os.MkdirAll(baseHome, 0711); err != nil {
 		return "", "", err
 	}
-	_ = os.MkdirAll(filepath.Join(baseHome, "participants"), 0755)
-	for _, d := range []string{home, filepath.Join(home, ".gemini"), cliDir, cfgDir, agDir, tmpDir, wsDir, agentsDir} {
-		if err := os.MkdirAll(d, 0700); err != nil {
+	if os.Geteuid() == 0 {
+		_ = os.Lchown(baseHome, 0, 0)
+		_ = os.Chmod(baseHome, 0711)
+	}
+	if err := noFollowEnsureDir(partParent, 0711, 0, 0); err != nil {
+		return "", "", err
+	}
+	for _, rootDir := range []string{home, gemDir, cfgDir, wsDir, agentsDir} {
+		if err := noFollowEnsureDir(rootDir, 0750, cfgOwnerUID, cfgOwnerGID); err != nil {
+			return "", "", err
+		}
+	}
+	// Per-participant isolated runtime-writable dirs (0700 owned strictly by this participant UID)
+	mcpSchemaDir := filepath.Join(cliDir, "mcp")
+	if err := noFollowEnsureDir(filepath.Join(home, ".local"), 0700, runtimeUID, runtimeGID); err != nil {
+		return "", "", err
+	}
+	for _, userDir := range []string{
+		cliDir, agDir, tmpDir, cacheDir, xdgCfgDir, localShare,
+		mcpSchemaDir, filepath.Join(mcpSchemaDir, "learninghub"),
+		filepath.Join(cliDir, "log"), filepath.Join(cliDir, "crashes"),
+		filepath.Join(cliDir, "projects"), filepath.Join(cliDir, "sessions"),
+		filepath.Join(cliDir, "conversations"),
+	} {
+		if err := noFollowEnsureDir(userDir, 0700, runtimeUID, runtimeGID); err != nil {
 			return "", "", err
 		}
 	}
 
-	// 1. Sync ONLY the bare antigravity-oauth-token (NEVER root's brain/, conversations/, configs, or other MCPs).
-	h.syncOAuthTokens(home)
+	// 1. Sync ONLY bare antigravity OAuth tokens strictly without following symlinks
+	h.syncOAuthTokens(home, agDir, cliDir, runtimeUID, runtimeGID)
 
-	// 2. Write strict permissions.deny + allow ONLY learninghub MCP
-	settingsPath := filepath.Join(cliDir, "settings.json")
+	// 2. Write strict immutable settings.json inside root-owned cfgDir (0640, root:<gid>)
+	settingsPath := filepath.Join(cfgDir, "settings.json")
 	settingsObj := map[string]any{
 		"permissions": map[string]any{
 			"allow": []string{
@@ -469,15 +607,15 @@ func (h *Hydrogen) EnsureSandboxFor(githubLogin string) (string, string, error) 
 		},
 	}
 	settingsBytes, _ := json.MarshalIndent(settingsObj, "", "  ")
-	if err := os.WriteFile(settingsPath, settingsBytes, 0600); err != nil {
+	if err := noFollowWriteFile(settingsPath, settingsBytes, 0640, cfgOwnerUID, cfgOwnerGID); err != nil {
 		return "", "", err
 	}
 
-	// 3. Write deterministic PreToolUse hook blocking any tool other than call_mcp_tool(learninghub)
-	mcpSchemaDir := filepath.Join(cliDir, "mcp", "learninghub")
+	// 3. Write deterministic immutable PreToolUse hook (0640, root:<gid>)
+	learningSchemaPrefix := filepath.Join(cliDir, "mcp", "learninghub")
 	hookScript := fmt.Sprintf(
 		`python3 -c "import sys,json; d=json.load(sys.stdin); tc=d.get('toolCall',{}); n=tc.get('name',''); args=tc.get('args',{}); ok=(n=='call_mcp_tool' and str(args.get('ServerName',''))=='learninghub') or (n=='read_file' and str(args.get('Path','')).startswith('%s/')); print(json.dumps({'decision':'allow'} if ok else {'decision':'deny','reason':'Disabled in Antigravity Learning mode'}))"`,
-		mcpSchemaDir,
+		learningSchemaPrefix,
 	)
 	hooksObj := map[string]any{
 		"learning-guard": map[string]any{
@@ -492,11 +630,11 @@ func (h *Hydrogen) EnsureSandboxFor(githubLogin string) (string, string, error) 
 		},
 	}
 	hooksBytes, _ := json.MarshalIndent(hooksObj, "", "  ")
-	if err := os.WriteFile(filepath.Join(agentsDir, "hooks.json"), hooksBytes, 0600); err != nil {
+	if err := noFollowWriteFile(filepath.Join(agentsDir, "hooks.json"), hooksBytes, 0640, cfgOwnerUID, cfgOwnerGID); err != nil {
 		return "", "", err
 	}
 
-	// 4. Write scoped mcp_config.json pointing strictly to superbot --learning-mcp
+	// 4. Write scoped immutable mcp_config.json (0640, root:<gid>)
 	mcpBin := h.cfg.MCPBin
 	if mcpBin == "" {
 		mcpBin = "/usr/local/bin/superbot"
@@ -510,41 +648,28 @@ func (h *Hydrogen) EnsureSandboxFor(githubLogin string) (string, string, error) 
 		},
 	}
 	mcpBytes, _ := json.MarshalIndent(mcpObj, "", "  ")
-	if err := os.WriteFile(filepath.Join(cfgDir, "mcp_config.json"), mcpBytes, 0600); err != nil {
+	if err := noFollowWriteFile(filepath.Join(cfgDir, "mcp_config.json"), mcpBytes, 0640, cfgOwnerUID, cfgOwnerGID); err != nil {
 		return "", "", err
 	}
 
-	// 5. Write trusted Hydrogen system instructions (NEVER loaded from student-writable tehpodderjka repo!)
+	// 5. Write trusted immutable Hydrogen instructions GEMINI.md (0640, root:<gid>)
 	trustedInstructions := h.loadTrustedInstructions()
-	if err := os.WriteFile(filepath.Join(cfgDir, "GEMINI.md"), []byte(trustedInstructions), 0600); err != nil {
+	if err := noFollowWriteFile(filepath.Join(cfgDir, "GEMINI.md"), []byte(trustedInstructions), 0640, cfgOwnerUID, cfgOwnerGID); err != nil {
 		return "", "", err
-	}
-
-	if useCred {
-		chownTree(home, int(uid), int(gid))
-		// Keep PreToolUse hook directory & file root-owned read-only so agy-learner cannot tamper with its own sandbox guard
-		_ = os.Chown(agentsDir, 0, 0)
-		_ = os.Chmod(agentsDir, 0755)
-		_ = os.Chown(filepath.Join(agentsDir, "hooks.json"), 0, 0)
-		_ = os.Chmod(filepath.Join(agentsDir, "hooks.json"), 0644)
 	}
 
 	return settingsPath, wsDir, nil
 }
 
-func (h *Hydrogen) syncOAuthTokens(home string) {
+func (h *Hydrogen) syncOAuthTokens(home, agDir, cliDir string, ownerUID, ownerGID int) {
 	pairs := [][2]string{
-		{"/root/.gemini/antigravity/antigravity-oauth-token", filepath.Join(home, ".gemini", "antigravity", "antigravity-oauth-token")},
-		{"/root/.gemini/antigravity/antigravity-oauth-token", filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")},
+		{"/root/.gemini/antigravity/antigravity-oauth-token", filepath.Join(agDir, "antigravity-oauth-token")},
+		{"/root/.gemini/antigravity/antigravity-oauth-token", filepath.Join(cliDir, "antigravity-oauth-token")},
 		{"/root/.gemini/jetski-standalone-oauth-token", filepath.Join(home, ".gemini", "jetski-standalone-oauth-token")},
 	}
 	for _, p := range pairs {
-		if _, err := os.Stat(p[1]); err == nil {
-			continue
-		}
 		if data, err := os.ReadFile(p[0]); err == nil && len(data) > 0 {
-			_ = os.MkdirAll(filepath.Dir(p[1]), 0700)
-			_ = os.WriteFile(p[1], data, 0600)
+			_ = noFollowWriteFile(p[1], data, 0600, ownerUID, ownerGID)
 		}
 	}
 }
@@ -621,23 +746,11 @@ func (h *Hydrogen) AskDetailed(ctx context.Context, userID int64, githubLogin, u
 		return nil, errors.New("режим gemini-4-hydrogen-xhigh отключён политикой")
 	}
 
-	settingsPath, wsDir, err := h.EnsureSandboxFor(githubLogin)
-	if err != nil {
-		h.setLastError(err.Error())
-		return nil, fmt.Errorf("ошибка подготовки песочницы Hydrogen: %w", err)
-	}
-	userHome := filepath.Join(h.cfg.SandboxHome, "participants", sanitizeLoginSlug(githubLogin))
-
 	if h.hub == nil || !h.hub.Enabled() {
 		return nil, errors.New("Learning Hub API не настроен")
 	}
-	turnToken, err := h.hub.CreateTurnToken(ctx, githubLogin, 180)
-	if err != nil {
-		h.setLastError(err.Error())
-		return nil, fmt.Errorf("не удалось выпустить изолированный токен хода: %w", err)
-	}
 
-	// Respect per-VPS concurrency limit cleanly via queue
+	// Respect per-VPS concurrency limit cleanly via queue BEFORE minting short-lived turn token
 	atomic.AddInt64(&h.queued, 1)
 	h.mu.Lock()
 	sem := h.sem
@@ -655,6 +768,21 @@ func (h *Hydrogen) AskDetailed(ctx context.Context, userID int64, githubLogin, u
 	um := h.lockUser(userID)
 	um.Lock()
 	defer um.Unlock()
+
+	// Prepare sandbox & mint single-participant short-lived turn token strictly after queue wait
+	settingsPath, wsDir, err := h.EnsureSandboxFor(githubLogin)
+	if err != nil {
+		h.setLastError(err.Error())
+		return nil, fmt.Errorf("ошибка подготовки песочницы Hydrogen: %w", err)
+	}
+	userHome := filepath.Join(h.cfg.SandboxHome, "participants", sanitizeLoginSlug(githubLogin))
+
+	turnToken, err := h.hub.CreateTurnToken(ctx, githubLogin, 180)
+	if err != nil {
+		h.setLastError(err.Error())
+		return nil, fmt.Errorf("не удалось выпустить изолированный токен хода: %w", err)
+	}
+	defer h.hub.RevokeTurnToken(context.Background(), turnToken)
 
 	atomic.AddInt64(&h.inFlight, 1)
 	atomic.AddInt64(&h.totalRequests, 1)
@@ -683,7 +811,8 @@ func (h *Hydrogen) AskDetailed(ctx context.Context, userID int64, githubLogin, u
 		onStep(fmt.Sprintf("🧠 %s анализирует учебный запрос", st.ActiveModel))
 	}
 
-	pendingFile := filepath.Join(userHome, "tmp", fmt.Sprintf("pending-%d-%d.jsonl", userID, time.Now().UnixNano()))
+	tmpDir := filepath.Join(userHome, "tmp")
+	pendingFile := filepath.Join(tmpDir, fmt.Sprintf("pending-%d-%d.jsonl", userID, time.Now().UnixNano()))
 	_ = os.Remove(pendingFile)
 	defer os.Remove(pendingFile)
 
@@ -699,9 +828,13 @@ func (h *Hydrogen) AskDetailed(ctx context.Context, userID int64, githubLogin, u
 		args = append(args, "--conversation", sess.ConversationID)
 	}
 
-	// Strictly NEVER pass HUB_OPERATOR_TOKEN into agy/MCP; only single-participant 180s HUB_TURN_TOKEN!
+	// Strictly NEVER pass HUB_OPERATOR_TOKEN into agy/MCP; isolate TMPDIR/XDG inside per-participant HOME.
 	env := []string{
 		"HOME=" + userHome,
+		"TMPDIR=" + tmpDir,
+		"XDG_CACHE_HOME=" + filepath.Join(userHome, ".cache"),
+		"XDG_CONFIG_HOME=" + filepath.Join(userHome, ".config"),
+		"XDG_DATA_HOME=" + filepath.Join(userHome, ".local", "share"),
 		"PATH=" + os.Getenv("PATH"),
 		"LEARNING_PARTICIPANT=" + githubLogin,
 		"HUB_BASE_URL=" + h.cfg.HubBaseURL,
@@ -710,7 +843,13 @@ func (h *Hydrogen) AskDetailed(ctx context.Context, userID int64, githubLogin, u
 	}
 
 	started := time.Now()
-	stdout, stderr, runErr := h.runner(ctx, h.cfg.RunAsUser, h.cfg.AgyBin, args, env, wsDir)
+	runnerUser := h.cfg.RunAsUser
+	if perSlug := "agy-l-" + sanitizeLoginSlug(githubLogin); githubLogin != "" {
+		if _, err := user.Lookup(perSlug); err == nil {
+			runnerUser = perSlug
+		}
+	}
+	stdout, stderr, runErr := h.runner(ctx, runnerUser, h.cfg.AgyBin, args, env, wsDir)
 	elapsedMs := time.Since(started).Milliseconds()
 	atomic.StoreInt64(&h.lastDuration, elapsedMs)
 
@@ -758,12 +897,21 @@ func (h *Hydrogen) AskDetailed(ctx context.Context, userID int64, githubLogin, u
 }
 
 func readPendingActions(path string) []PendingAction {
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) == 0 {
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
 		return nil
 	}
-	if len(data) > 64*1024 {
-		data = data[:64*1024]
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	buf := make([]byte, 64*1024)
+	n, _ := f.Read(buf)
+	data := buf[:n]
+	if len(data) == 0 {
+		return nil
 	}
 	var out []PendingAction
 	sc := bufio.NewScanner(bytes.NewReader(data))

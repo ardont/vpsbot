@@ -31,8 +31,15 @@ type mcpError struct {
 }
 
 // RunLearningMCPStdio serves a strictly scoped stdio MCP server for Antigravity Learning (Hydrogen).
-// Uses single-participant short-lived HUB_TURN_TOKEN (never shared HUB_OPERATOR_TOKEN).
+// Refuses UID 0 and uses single-participant short-lived HUB_TURN_TOKEN (never shared HUB_OPERATOR_TOKEN).
 func RunLearningMCPStdio(r io.Reader, w io.Writer) error {
+	if os.Geteuid() == 0 {
+		return fmt.Errorf("безопасность: --learning-mcp запрещено запускать от UID 0")
+	}
+	return serveLearningMCPStdio(r, w)
+}
+
+func serveLearningMCPStdio(r io.Reader, w io.Writer) error {
 	hubURL := strings.TrimSpace(os.Getenv("HUB_BASE_URL"))
 	turnTok := strings.TrimSpace(os.Getenv("HUB_TURN_TOKEN"))
 	opTok := strings.TrimSpace(os.Getenv("HUB_OPERATOR_TOKEN"))

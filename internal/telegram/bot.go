@@ -380,16 +380,28 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 	case "⚙️ Меню", "⚙️ Все функции":
 		b.sendMainMenu(msg.Chat.ID, "⚙️ <b>Главное меню SuperBot:</b>\nВыберите действие или категорию:")
 		return
+	case "🎓 Обучение":
+		if b.auth.IsAdmin(userID) {
+			b.setAdminMode(userID, "cabinet")
+			b.sendPersistentKeyboard(msg.Chat.ID, "🎓 <b>Учебный кабинет администратора</b>\nАктивный режим: <b>Выбор раздела обучения</b>\n\nВыберите «🎓 Моё обучение», управление командой, AI Control Center или вернитесь в обычный SuperBot.")
+			return
+		}
 	case "🎓 Моё обучение":
 		if b.auth.IsAdmin(userID) {
 			b.setAdminMode(userID, "learning")
-			b.sendLearnerKeyboard(msg.Chat.ID, true, "🎓 <b>Режим переключён: Antigravity Learning (Hydrogen)</b>\n\nВсе учебные сообщения теперь идут в <b>Hydrogen (Gemini 4)</b>. Для возврата нажмите «🛠 Antigravity».")
+			b.sendLearnerKeyboard(msg.Chat.ID, true, "🎓 <b>Режим переключён: Antigravity Learning (Hydrogen)</b>\n\nВсе учебные сообщения теперь идут в <b>Hydrogen (Gemini 4)</b>. Для возврата нажмите «⬅️ Вернуться в SuperBot».")
 			return
 		}
-	case "🛠 Antigravity":
+	case "🛠 Antigravity", "⬅️ Вернуться в SuperBot":
 		if b.auth.IsAdmin(userID) {
 			b.setAdminMode(userID, "engineer")
-			b.sendPersistentKeyboard(msg.Chat.ID, "🛠 <b>Режим переключён: Antigravity Engineer</b>\n\nДоступен полный инженерный агент и управление VPS.")
+			b.sendPersistentKeyboard(msg.Chat.ID, "🛠 <b>Режим переключён: Antigravity Engineer (SuperBot)</b>\n\nДоступен полный инженерный агент и управление VPS.")
+			return
+		}
+	case "⬅️ Учебный кабинет":
+		if b.auth.IsAdmin(userID) {
+			b.setAdminMode(userID, "cabinet")
+			b.sendPersistentKeyboard(msg.Chat.ID, "🎓 <b>Учебный кабинет администратора</b>\nАктивный режим: <b>Выбор раздела обучения</b>")
 			return
 		}
 	case "👥 Управление обучением":
@@ -432,7 +444,8 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 
 		switch cmd {
 		case "/start", "/menu":
-			b.sendPersistentKeyboard(msg.Chat.ID, "👋 <b>Добро пожаловать в SuperBot!</b>\nКнопки быстрого доступа закреплены внизу экрана 👇")
+			b.syncRoleCommands(msg.Chat.ID, userID)
+			b.sendPersistentKeyboard(msg.Chat.ID, "👋 <b>Добро пожаловать в SuperBot!</b>\nКнопки быстрого доступа (включая «🎓 Обучение») закреплены внизу экрана 👇")
 			b.sendMainMenu(msg.Chat.ID, "⚙️ <b>Интерактивные разделы:</b>")
 
 		case "/services", "/serv":
@@ -1739,10 +1752,51 @@ func (b *Bot) getMainMenuMarkup() tgbotapi.InlineKeyboardMarkup {
 			tgbotapi.NewInlineKeyboardButtonData("🔄 Новый диалог ИИ", "act_new_ai"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🎓 Управление обучением", "adm_learn_menu"),
+			tgbotapi.NewInlineKeyboardButtonData("🤖 AI Control Center", "adm_aicc_menu"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonURL("🔑 Вход в Antigravity", "https://vm-576151.tailb9b76e.ts.net:43429"),
 			tgbotapi.NewInlineKeyboardButtonData("⚙️ Все функции", "menu_all"),
 		),
 	)
+}
+
+func (b *Bot) syncRoleCommands(chatID, userID int64) {
+	if b.api == nil {
+		return
+	}
+	var cmds []tgbotapi.BotCommand
+	if b.auth.IsLearner(userID) {
+		cmds = []tgbotapi.BotCommand{
+			{Command: "start", Description: "Учебный кабинет DS Learning Hub"},
+			{Command: "menu", Description: "Показать учебное меню"},
+			{Command: "today", Description: "План на сегодня"},
+			{Command: "continue", Description: "Продолжить обучение"},
+			{Command: "roadmap", Description: "Мой Roadmap и прогресс"},
+			{Command: "done", Description: "Отметить пройденную тему"},
+			{Command: "check", Description: "Проверить знания / опрос"},
+			{Command: "repeat", Description: "Темы для повторения"},
+			{Command: "onboarding", Description: "Пройти входной onboarding"},
+			{Command: "search", Description: "Поиск по хендбукам и Hub"},
+			{Command: "dashboard", Description: "Войти в веб-дашборд"},
+			{Command: "reset", Description: "Новый диалог с Hydrogen"},
+			{Command: "help", Description: "Справка по учебному режиму"},
+		}
+	} else if b.auth.IsAdmin(userID) {
+		cmds = []tgbotapi.BotCommand{
+			{Command: "start", Description: "Главное меню SuperBot"},
+			{Command: "menu", Description: "Интерактивные разделы и клавиатура"},
+			{Command: "learn", Description: "Учебный режим Antigravity Learning"},
+			{Command: "dashboard", Description: "Открыть DS Learning Hub"},
+			{Command: "hub_assign", Description: "Назначить Issue участнику Hub"},
+			{Command: "services", Description: "Управление сервисами VPS"},
+			{Command: "help", Description: "Справка"},
+		}
+	} else {
+		return
+	}
+	_, _ = b.api.Request(tgbotapi.NewSetMyCommandsWithScope(tgbotapi.NewBotCommandScopeChat(chatID), cmds...))
 }
 
 func (b *Bot) getPersistentKeyboard(chatID int64) tgbotapi.ReplyKeyboardMarkup {
@@ -1755,6 +1809,12 @@ func (b *Bot) getPersistentKeyboard(chatID int64) tgbotapi.ReplyKeyboardMarkup {
 	if b.auth.IsAdmin(chatID) {
 		if b.isAdminLearningMode(chatID) {
 			return b.getLearnerKeyboard(true)
+		}
+		b.adminModeMu.RLock()
+		mode := b.adminMode[chatID]
+		b.adminModeMu.RUnlock()
+		if mode == "cabinet" {
+			return b.getAdminLearningCabinetKeyboard()
 		}
 		return b.getAdminPersistentKeyboard()
 	}
