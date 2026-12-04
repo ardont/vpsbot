@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -42,28 +44,36 @@ func (b *Bot) getAdminPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
 
 func (b *Bot) getAdminLearningCabinetKeyboard() tgbotapi.ReplyKeyboardMarkup {
 	keyboard := tgbotapi.NewReplyKeyboard(
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("🎓 Моё обучение"),
-			tgbotapi.NewKeyboardButton("👥 Управление обучением"),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("🤖 AI Control Center"),
-			tgbotapi.NewKeyboardButton("🌐 Дашборд"),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("⬅️ Вернуться в SuperBot"),
-		),
+		tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("🎓 Моё обучение"), tgbotapi.NewKeyboardButton("⚙️ Управление")),
+		tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("🌐 Дашборд"), tgbotapi.NewKeyboardButton("🖥 SuperBot")),
 	)
 	keyboard.ResizeKeyboard = true
-	keyboard.InputFieldPlaceholder = "Учебный кабинет администратора..."
 	return keyboard
 }
 
-func (b *Bot) isAdminLearningMode(userID int64) bool {
+func (b *Bot) adminModePath(userID int64) string {
+	if b.cfg.LearningPrefsFile == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s.mode-%d", b.cfg.LearningPrefsFile, userID)
+}
+
+func (b *Bot) getAdminMode(userID int64) string {
 	b.adminModeMu.RLock()
 	defer b.adminModeMu.RUnlock()
-	return b.adminMode[userID] == "learning"
+	if mode := b.adminMode[userID]; mode != "" {
+		return mode
+	}
+	if raw, err := os.ReadFile(b.adminModePath(userID)); err == nil {
+		switch mode := strings.TrimSpace(string(raw)); mode {
+		case "learning", "cabinet", "engineer":
+			return mode
+		}
+	}
+	return ""
 }
+
+func (b *Bot) isAdminLearningMode(userID int64) bool { return b.getAdminMode(userID) == "learning" }
 
 func (b *Bot) setAdminMode(userID int64, mode string) {
 	b.adminModeMu.Lock()
@@ -72,6 +82,23 @@ func (b *Bot) setAdminMode(userID int64, mode string) {
 		b.adminMode = make(map[int64]string)
 	}
 	b.adminMode[userID] = mode
+	path := b.adminModePath(userID)
+	if path == "" {
+		return
+	}
+	if os.MkdirAll(filepath.Dir(path), 0700) != nil {
+		return
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".learning-mode-*")
+	if err != nil {
+		return
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.WriteString(mode)
+	closeErr := file.Close()
+	if writeErr == nil && closeErr == nil {
+		_ = os.Rename(file.Name(), path)
+	}
 }
 
 // handleAdminLearningCallback handles admin-only Learning Hub & AI Control Center callbacks.
@@ -81,7 +108,7 @@ func (b *Bot) handleAdminLearningCallback(cb *tgbotapi.CallbackQuery, answerCb f
 		return false
 	}
 	userID := cb.From.ID
-	if !b.auth.IsAdmin(userID) && userID != b.cfg.TelegramAdminID {
+	if !b.auth.IsAdmin(userID) || !cb.Message.Chat.IsPrivate() || cb.Message.Chat.ID != userID {
 		answerCb("🔒 Только для администратора.", true)
 		return true
 	}
@@ -93,6 +120,27 @@ func (b *Bot) handleAdminLearningCallback(cb *tgbotapi.CallbackQuery, answerCb f
 	switch {
 	case data == "adm_learn_menu":
 		b.showAdminLearningManagement(chatID, msgID)
+	case data == "adm_learn_attention":
+		b.showAdminLearningAttention(chatID, msgID)
+	case data == "adm_learn_participants":
+		b.showAdminLearningSection(chatID, msgID, "👥 Участники", [][]tgbotapi.InlineKeyboardButton{
+			{learnButton("Участники и прогресс", "adm_learn_progress"), learnButton("Роли и привязки", "adm_learn_members")},
+		})
+	case data == "adm_learn_plans":
+		b.showAdminLearningSection(chatID, msgID, "📅 Учебные планы", [][]tgbotapi.InlineKeyboardButton{
+			{learnButton("Планы и согласования", "adm_learn_proposals"), learnButton("Назначить задание", "adm_learn_assign")},
+			{learnButton("Расписание", "learn_schedule"), learnButton("Веб-кабинет", "adm_learn_dashboard")},
+		})
+	case data == "adm_learn_program":
+		b.showAdminLearningSection(chatID, msgID, "🗺 Учебная программа", [][]tgbotapi.InlineKeyboardButton{
+			{learnButton("Компетенции", "adm_learn_skills"), learnButton("Приоритеты", "adm_learn_priorities")},
+			{learnButton("Библиотека", "adm_learn_library"), learnButton("Веб-кабинет", "adm_learn_dashboard")},
+		})
+	case data == "adm_learn_dashboard":
+		b.sendHubDashboardLink(chatID, b.auth.GetGitHubLogin(userID))
+	case data == "adm_learn_back":
+		b.setAdminMode(userID, "cabinet")
+		b.sendPersistentKeyboard(chatID, "🎓 <b>Учебный кабинет</b>")
 	case data == "adm_learn_members":
 		b.showAdminHubMembers(chatID)
 	case data == "adm_learn_progress":
@@ -192,30 +240,52 @@ func (b *Bot) handleAdminLearningCallback(cb *tgbotapi.CallbackQuery, answerCb f
 }
 
 func (b *Bot) showAdminLearningManagement(chatID int64, msgID int) {
-	text := "👥 <b>Управление обучением DS Learning Hub</b>\n\nУправление участниками, прогрессом, компетенциями, планами, приоритетами, библиотекой и GitHub:"
-	markup := tgbotapi.NewInlineKeyboardMarkup(
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("👤 Участники и привязки", "adm_learn_members"),
-			tgbotapi.NewInlineKeyboardButtonData("📊 Общий прогресс", "adm_learn_progress"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🗺 Карта компетенций", "adm_learn_skills"),
-			tgbotapi.NewInlineKeyboardButtonData("📌 Назначить задание", "adm_learn_assign"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🤝 Планы и согласования", "adm_learn_proposals"),
-			tgbotapi.NewInlineKeyboardButtonData("🎯 Приоритеты", "adm_learn_priorities"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("📚 Библиотека", "adm_learn_library"),
-			tgbotapi.NewInlineKeyboardButtonData("🔄 Синхронизация GitHub", "adm_aicc_sync"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🛡 Роли SuperBot", "menu_users"),
-			tgbotapi.NewInlineKeyboardButtonData("⬅️ Назад в SuperBot", "menu_main"),
-		),
-	)
-	b.editOrSendHTML(chatID, msgID, text, markup)
+	b.editOrSendHTML(chatID, msgID, "⚙️ <b>Управление обучением</b>", learningMenu([][]tgbotapi.InlineKeyboardButton{
+		{learnButton("📥 Требуют внимания", "adm_learn_attention")},
+		{learnButton("👥 Участники", "adm_learn_participants"), learnButton("📅 Учебные планы", "adm_learn_plans")},
+		{learnButton("🗺 Учебная программа", "adm_learn_program"), learnButton("🤖 AI и интеграции", "adm_aicc_menu")},
+		{learnButton("🌐 Дашборд", "adm_learn_dashboard"), learnButton("⬅️ Назад", "adm_learn_back")},
+	}))
+}
+
+func (b *Bot) showAdminLearningSection(chatID int64, msgID int, name string, rows [][]tgbotapi.InlineKeyboardButton) {
+	rows = append(rows, []tgbotapi.InlineKeyboardButton{learnButton("⬅️ Управление", "adm_learn_menu")})
+	b.editOrSendHTML(chatID, msgID, "<b>"+html.EscapeString(name)+"</b>", learningMenu(rows))
+}
+
+func (b *Bot) showAdminLearningAttention(chatID int64, msgID int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	raw, err := b.hubAdmin.Dashboard(ctx)
+	var data struct {
+		Proposals []struct{ Status string }
+		Sync      struct{ Error string }
+		Cloud     struct{ Requests []struct{ Status string } }
+	}
+	if err != nil || json.Unmarshal(raw, &data) != nil {
+		b.sendText(chatID, "Не удалось проверить ожидающие действия. Попробуйте ещё раз.")
+		return
+	}
+	waiting, review := 0, 0
+	for _, p := range data.Proposals {
+		if p.Status == "pending" {
+			waiting++
+		}
+	}
+	for _, r := range data.Cloud.Requests {
+		if r.Status == "queued" {
+			review++
+		}
+	}
+	text := fmt.Sprintf("📥 <b>Требуют внимания</b>\n\nПланы на согласовании: %d\nЗапросы в очереди ChatGPT: %d", waiting, review)
+	if data.Sync.Error != "" {
+		text += "\nGitHub сообщает об ошибке синхронизации."
+	}
+	b.editOrSendHTML(chatID, msgID, text, learningMenu([][]tgbotapi.InlineKeyboardButton{
+		{learnButton("Планы", "adm_learn_proposals"), learnButton("Входящие отчёты", "adm_aicc_confirm_help")},
+		{learnButton("Очередь ChatGPT", "adm_aicc_queue"), learnButton("Интеграции", "adm_aicc_errors")},
+		{learnButton("⬅️ Управление", "adm_learn_menu")},
+	}))
 }
 
 func (b *Bot) showAIControlCenter(chatID int64, msgID int) {
@@ -234,7 +304,7 @@ func (b *Bot) showAIControlCenter(chatID int64, msgID int) {
 			tgbotapi.NewInlineKeyboardButtonData("🔄 Синхронизировать GitHub", "adm_aicc_sync"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("⬅️ Назад в SuperBot", "menu_main"),
+			tgbotapi.NewInlineKeyboardButtonData("⬅️ Управление", "adm_learn_menu"),
 		),
 	)
 	b.editOrSendHTML(chatID, msgID, text, markup)

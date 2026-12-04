@@ -29,46 +29,14 @@ type pendingHubAction struct {
 	ExpiresAt time.Time
 }
 
-func (b *Bot) getLearnerKeyboard(isAdmin bool) tgbotapi.ReplyKeyboardMarkup {
-	rows := [][]tgbotapi.KeyboardButton{
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("📅 Сегодня"),
-			tgbotapi.NewKeyboardButton("📖 Продолжить обучение"),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("🗺 Мой Roadmap"),
-			tgbotapi.NewKeyboardButton("✅ Тема пройдена"),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("📎 Прикрепить результат"),
-			tgbotapi.NewKeyboardButton("🧠 Проверить знания"),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("🔁 Повторить тему"),
-			tgbotapi.NewKeyboardButton("🧠 Учебный AI"),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("📚 Материалы"),
-			tgbotapi.NewKeyboardButton("🗓 Расписание"),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("🎯 Карьера"),
-			tgbotapi.NewKeyboardButton("👥 Команда"),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("🌐 Дашборд"),
-			tgbotapi.NewKeyboardButton("⚙️ Настройки"),
-		),
-	}
-	if isAdmin {
-		rows = append(rows, tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("⬅️ Учебный кабинет"),
-			tgbotapi.NewKeyboardButton("⬅️ Вернуться в SuperBot"),
-		))
-	}
-	kb := tgbotapi.NewReplyKeyboard(rows...)
+func (b *Bot) getLearnerKeyboard(_ bool) tgbotapi.ReplyKeyboardMarkup {
+	kb := tgbotapi.NewReplyKeyboard(
+		tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("📅 Сегодня"), tgbotapi.NewKeyboardButton("🗺 Roadmap")),
+		tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("💬 Наставник"), tgbotapi.NewKeyboardButton("📚 Библиотека")),
+		tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("👤 Профиль"), tgbotapi.NewKeyboardButton("☰ Ещё")),
+	)
 	kb.ResizeKeyboard = true
-	kb.InputFieldPlaceholder = "Вопрос учебному Hydrogen или кнопка меню..."
+	kb.InputFieldPlaceholder = "Задайте учебный вопрос"
 	return kb
 }
 
@@ -151,9 +119,13 @@ func (b *Bot) handleLearningSessionMessage(msg *IncomingMessage, isAdmin bool) {
 		return
 	case "📖 Продолжить обучение", "/continue":
 		b.setLearnerInput(userID, nil)
-		b.handleLearnerContinue(chatID, userID, ghLogin)
+		b.openNextLearningStep(chatID, userID, ghLogin, 0)
 		return
-	case "🗺 Мой Roadmap", "📊 Мой прогресс", "/roadmap", "/progress", "/context":
+	case "🗺 Roadmap", "🗺 Мой Roadmap", "/roadmap":
+		b.setLearnerInput(userID, nil)
+		b.showLearnerRoadmap(chatID, ghLogin, 0, 0)
+		return
+	case "📊 Мой прогресс", "/progress", "/context":
 		b.setLearnerInput(userID, nil)
 		b.showLearnerProgressMenu(chatID, ghLogin, 0)
 		return
@@ -176,11 +148,11 @@ func (b *Bot) handleLearningSessionMessage(msg *IncomingMessage, isAdmin bool) {
 		b.setLearnerInput(userID, nil)
 		b.startLearnerOnboarding(chatID, userID, ghLogin)
 		return
-	case "🧠 Учебный AI", "/ai":
+	case "💬 Наставник", "🧠 Учебный AI", "/ai":
 		b.setLearnerInput(userID, nil)
 		b.showLearnerAIMenu(chatID, userID, ghLogin, 0)
 		return
-	case "📚 Материалы", "/materials":
+	case "📚 Библиотека", "📚 Материалы", "/materials":
 		b.setLearnerInput(userID, nil)
 		b.showLearnerMaterialsMenu(chatID, 0)
 		return
@@ -199,6 +171,14 @@ func (b *Bot) handleLearningSessionMessage(msg *IncomingMessage, isAdmin bool) {
 	case "🌐 Дашборд", "/dashboard":
 		b.setLearnerInput(userID, nil)
 		b.sendHubDashboardLink(chatID, ghLogin)
+		return
+	case "👤 Профиль":
+		b.setLearnerInput(userID, nil)
+		b.showLearnerProfile(chatID, ghLogin, 0)
+		return
+	case "☰ Ещё":
+		b.setLearnerInput(userID, nil)
+		b.showLearnerMore(chatID, userID, 0)
 		return
 	case "⚙️ Настройки", "/settings":
 		b.setLearnerInput(userID, nil)
@@ -252,7 +232,7 @@ func (b *Bot) handleLearnerCallback(cb *tgbotapi.CallbackQuery, answerCb func(st
 	msgID := cb.Message.MessageID
 	data := cb.Data
 
-	if !strings.HasPrefix(data, "learn_") {
+	if !cb.Message.Chat.IsPrivate() || chatID != userID || !strings.HasPrefix(data, "learn_") {
 		answerCb("🔒 Доступ ограничен учебным режимом.", true)
 		return
 	}
@@ -264,17 +244,46 @@ func (b *Bot) handleLearnerCallback(cb *tgbotapi.CallbackQuery, answerCb func(st
 	}
 
 	answerCb("", false)
+	switch data {
+	case "learn_main", "learn_today", "learn_tasks", "learn_more", "learn_profile", "learn_progress", "learn_ai", "learn_materials", "learn_schedule", "learn_career", "learn_team", "learn_settings":
+		b.setLearnerInput(userID, nil)
+	}
 
 	switch {
 	case data == "learn_main":
 		b.setLearnerInput(userID, nil)
-		b.sendLearnerKeyboard(chatID, b.auth.IsAdmin(userID), "🎓 <b>Учебный режим Learning Hub</b>\nВыберите раздел в меню или напишите вопрос.")
+		b.showLearnerToday(chatID, ghLogin, msgID)
 	case data == "learn_today":
 		b.showLearnerToday(chatID, ghLogin, msgID)
 	case data == "learn_tasks":
 		b.showLearnerTasksMenu(chatID, ghLogin, msgID)
 	case data == "learn_ai":
 		b.showLearnerAIMenu(chatID, userID, ghLogin, msgID)
+	case data == "learn_more":
+		b.showLearnerMore(chatID, userID, msgID)
+	case data == "learn_cabinet" && b.auth.IsAdmin(userID):
+		b.setLearnerInput(userID, nil)
+		b.setAdminMode(userID, "cabinet")
+		b.sendPersistentKeyboard(chatID, "🎓 <b>Учебный кабинет</b>")
+	case data == "learn_profile":
+		b.showLearnerProfile(chatID, ghLogin, msgID)
+	case data == "learn_profile_goal":
+		b.promptLearnerInput(chatID, userID, "profile_goal", "Напишите вашу учебную цель одним сообщением.")
+	case data == "learn_profile_hours":
+		b.promptLearnerInput(chatID, userID, "profile_hours", "Сколько часов в неделю вы можете учиться? Например, 6,5.")
+	case data == "learn_help":
+		b.editOrSendHTML(chatID, msgID, "❓ <b>Помощь</b>\nСегодня — следующий шаг. В карточке темы можно отметить прохождение. Любой учебный вопрос можно написать прямо сюда.", learningMenu([][]tgbotapi.InlineKeyboardButton{{learnButton("⬅️ Назад", "learn_more")}}))
+	case strings.HasPrefix(data, "learn_road:"):
+		page, _ := strconv.Atoi(strings.TrimPrefix(data, "learn_road:"))
+		b.showLearnerRoadmap(chatID, ghLogin, msgID, page)
+	case strings.HasPrefix(data, "learn_topic:"):
+		b.showLearningTopic(chatID, userID, ghLogin, msgID, strings.TrimPrefix(data, "learn_topic:"))
+	case strings.HasPrefix(data, "learn_proof:"):
+		b.promptTopicProof(chatID, userID, ghLogin, strings.TrimPrefix(data, "learn_proof:"))
+	case strings.HasPrefix(data, "learn_topic_ai:"):
+		b.askAboutTopic(chatID, userID, ghLogin, strings.TrimPrefix(data, "learn_topic_ai:"))
+	case data == "learn_handbooks":
+		b.sendLearnerSearch(chatID, ghLogin, "хендбук")
 	case data == "learn_progress":
 		b.showLearnerProgressMenu(chatID, ghLogin, msgID)
 	case data == "learn_materials":
@@ -306,16 +315,15 @@ func (b *Bot) handleLearnerCallback(cb *tgbotapi.CallbackQuery, answerCb func(st
 	case data == "learn_ask_cloud":
 		b.promptLearnerInput(chatID, userID, "cloud", "☁️ Опишите задачу или сложный вопрос для очереди ChatGPT (при необходимости приложите HTTPS-ссылку):")
 	case data == "learn_ask_avail":
-		b.promptLearnerInput(chatID, userID, "avail", "🕒 Укажите часовой пояс и доступность (например: <code>Europe/Moscow | Пн,Ср 19:00-21:00</code>):")
+		b.sendHubDashboardLink(chatID, ghLogin)
 	case data == "learn_reports":
 		b.showLearnerReports(chatID, ghLogin)
 	case strings.HasPrefix(data, "learn_rep_"):
-		repID := strings.TrimPrefix(data, "learn_rep_")
-		b.showSingleOriginalReport(chatID, ghLogin, repID)
+		b.openLearningReport(chatID, ghLogin, strings.TrimPrefix(data, "learn_rep_"))
 	case data == "learn_quiz_check":
 		b.showLearnerQuizPrompt(chatID, userID, ghLogin)
 	case data == "learn_continue":
-		b.handleLearnerContinue(chatID, userID, ghLogin)
+		b.openNextLearningStep(chatID, userID, ghLogin, msgID)
 	case data == "learn_onboarding":
 		b.startLearnerOnboarding(chatID, userID, ghLogin)
 	case data == "learn_ask_progress":
@@ -363,13 +371,13 @@ func (b *Bot) handleLearnerCallback(cb *tgbotapi.CallbackQuery, answerCb func(st
 	case data == "learn_send_evening":
 		b.sendText(chatID, "🌙 <b>Вечерний check-in:</b>\nНапишите в чат, что удалось изучить сегодня, что вызвало трудности, и нужно ли скорректировать план на завтра.")
 	case data == "learn_confirm_cloud":
-		b.confirmPendingCloud(chatID, userID, ghLogin)
+		b.sendText(chatID, "Эта кнопка устарела. Создайте новый запрос из «Наставника».")
 	case data == "learn_confirm_material":
-		b.confirmPendingMaterial(chatID, userID, ghLogin)
+		b.sendText(chatID, "Эта кнопка устарела. Откройте «Библиотеку».")
 	case strings.HasPrefix(data, "learn_appr_ok:"):
 		b.submitPlanApproval(chatID, ghLogin, strings.TrimPrefix(data, "learn_appr_ok:"), "approve")
 	case strings.HasPrefix(data, "learn_appr_no:"):
-		b.submitPlanApproval(chatID, ghLogin, strings.TrimPrefix(data, "learn_appr_no:"), "reject")
+		b.submitPlanApproval(chatID, ghLogin, strings.TrimPrefix(data, "learn_appr_no:"), "decline")
 	}
 }
 
@@ -391,6 +399,14 @@ func (b *Bot) processLearnerInput(chatID, userID int64, ghLogin string, st *lear
 	defer cancel()
 
 	switch st.Kind {
+	case "profile_goal", "profile_hours":
+		b.editLearningProfile(chatID, ghLogin, st.Kind, text)
+	case "topic_proof":
+		proof := "self_reported"
+		if len(learnURL("Результат", text)) > 0 {
+			proof = "link"
+		}
+		b.saveTopicProof(chatID, userID, ghLogin, st.Meta["ref"], text, proof)
 	case "search":
 		b.sendLearnerSearch(chatID, ghLogin, text)
 	case "submit":
@@ -431,17 +447,12 @@ func (b *Bot) processLearnerInput(chatID, userID int64, ghLogin string, st *lear
 		if len(parts) >= 3 && strings.TrimSpace(parts[2]) != "" {
 			kind = strings.TrimSpace(parts[2])
 		}
-		b.learnStateMu.Lock()
-		if b.learnPending == nil {
-			b.learnPending = make(map[int64]map[string]string)
-		}
-		b.learnPending[userID] = map[string]string{"url": u, "title": title, "kind": kind}
-		b.learnStateMu.Unlock()
+		nonce := b.registerPendingAction(userID, ghLogin, learninghub.PendingAction{Command: "material_intake", Summary: "Материал передан на обработку", Payload: map[string]any{"url": u, "title": title, "kind": kind, "share_with_work": true}})
 
 		markup := tgbotapi.NewInlineKeyboardMarkup(
 			tgbotapi.NewInlineKeyboardRow(
-				tgbotapi.NewInlineKeyboardButtonData("✅ Подтвердить публикацию", "learn_confirm_material"),
-				tgbotapi.NewInlineKeyboardButtonData("❌ Отмена", "learn_cancel_input"),
+				tgbotapi.NewInlineKeyboardButtonData("✅ Подтвердить публикацию", "learn_p_ok:"+nonce),
+				tgbotapi.NewInlineKeyboardButtonData("❌ Отмена", "learn_p_no:"+nonce),
 			),
 		)
 		msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("📚 <b>Подтвердите добавление материала:</b>\n• <b>Название:</b> %s\n• <b>Тип:</b> <code>%s</code>\n• <b>URL:</b> %s", html.EscapeString(title), html.EscapeString(kind), html.EscapeString(u)))
@@ -450,17 +461,12 @@ func (b *Bot) processLearnerInput(chatID, userID int64, ghLogin string, st *lear
 		_, _ = b.api.Send(msg)
 
 	case "cloud":
-		b.learnStateMu.Lock()
-		if b.learnPending == nil {
-			b.learnPending = make(map[int64]map[string]string)
-		}
-		b.learnPending[userID] = map[string]string{"goal": text}
-		b.learnStateMu.Unlock()
+		nonce := b.registerPendingAction(userID, ghLogin, learninghub.PendingAction{Command: "cloud_request", Summary: "Запрос в очереди ChatGPT", Payload: map[string]any{"goal": text, "type": "participant_question", "share_with_work": true}})
 
 		markup := tgbotapi.NewInlineKeyboardMarkup(
 			tgbotapi.NewInlineKeyboardRow(
-				tgbotapi.NewInlineKeyboardButtonData("✅ Опубликовать заявку в ChatGPT", "learn_confirm_cloud"),
-				tgbotapi.NewInlineKeyboardButtonData("❌ Отмена", "learn_cancel_input"),
+				tgbotapi.NewInlineKeyboardButtonData("✅ Опубликовать заявку в ChatGPT", "learn_p_ok:"+nonce),
+				tgbotapi.NewInlineKeyboardButtonData("❌ Отмена", "learn_p_no:"+nonce),
 			),
 		)
 		msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("☁️ <b>Подтвердите отправку заявки в очередь ChatGPT:</b>\n\n<i>%s</i>", html.EscapeString(text)))
@@ -469,24 +475,7 @@ func (b *Bot) processLearnerInput(chatID, userID int64, ghLogin string, st *lear
 		_, _ = b.api.Send(msg)
 
 	case "avail":
-		parts := strings.Split(text, "|")
-		if len(parts) < 2 {
-			b.sendText(chatID, "❌ Укажите через <code>|</code>: <code>Europe/Moscow | Пн,Ср 19:00-21:00</code>")
-			return
-		}
-		tz := strings.TrimSpace(parts[0])
-		note := strings.TrimSpace(parts[1])
-		_, err := b.hubCli.CommandParticipant(ctx, ghLogin, "availability", learninghub.NewIdempotencyKey("avail"), map[string]any{
-			"time_zone": tz,
-			"weekly":    []map[string]string{{"weekday": "mon", "start": "19:00", "end": "21:00"}},
-			"confirmed": true,
-			"note":      note,
-		})
-		if err != nil {
-			b.sendText(chatID, fmt.Sprintf("⚠️ Ошибка обновления доступности: %s", html.EscapeString(err.Error())))
-			return
-		}
-		b.sendText(chatID, "✅ <b>Доступность обновлена.</b> Для детальной настройки интервалов используйте веб-дашборд (/dashboard).")
+		b.sendHubDashboardLink(chatID, ghLogin)
 
 	case "progress", "screenshot_progress":
 		proof := "self_reported"
@@ -500,67 +489,12 @@ func (b *Bot) processLearnerInput(chatID, userID int64, ghLogin string, st *lear
 	}
 }
 
-func (b *Bot) confirmPendingCloud(chatID, userID int64, ghLogin string) {
-	b.learnStateMu.Lock()
-	pending := b.learnPending[userID]
-	delete(b.learnPending, userID)
-	b.learnStateMu.Unlock()
-	if pending == nil || pending["goal"] == "" {
-		b.sendText(chatID, "⚠️ Нет ожидающей заявки.")
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	raw, err := b.hubCli.CommandParticipant(ctx, ghLogin, "cloud_request", learninghub.NewIdempotencyKey("cloudreq"), map[string]any{
-		"type":            "participant_question",
-		"goal":            pending["goal"],
-		"share_with_work": true,
-	})
-	if err != nil {
-		b.sendText(chatID, fmt.Sprintf("⚠️ Ошибка постановки заявки: %s", html.EscapeString(err.Error())))
-		return
-	}
-	var out struct {
-		Target string `json:"target"`
-	}
-	_ = json.Unmarshal(raw, &out)
-	b.sendText(chatID, fmt.Sprintf("☁️ <b>Заявка поставлена в очередь ChatGPT (queued):</b>\nID: <code>%s</code>\n\nКогда отчёт будет готов и подтверждён администратором, вы получите оригинальный результат.", html.EscapeString(out.Target)))
-}
-
-func (b *Bot) confirmPendingMaterial(chatID, userID int64, ghLogin string) {
-	b.learnStateMu.Lock()
-	pending := b.learnPending[userID]
-	delete(b.learnPending, userID)
-	b.learnStateMu.Unlock()
-	if pending == nil || pending["url"] == "" {
-		b.sendText(chatID, "⚠️ Нет ожидающего материала.")
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	raw, err := b.hubCli.CommandParticipant(ctx, ghLogin, "material_intake", learninghub.NewIdempotencyKey("mat"), map[string]any{
-		"title":           pending["title"],
-		"url":             pending["url"],
-		"kind":            pending["kind"],
-		"share_with_work": true,
-	})
-	if err != nil {
-		b.sendText(chatID, fmt.Sprintf("⚠️ Ошибка добавления материала: %s", html.EscapeString(err.Error())))
-		return
-	}
-	var out struct {
-		Target string `json:"target"`
-	}
-	_ = json.Unmarshal(raw, &out)
-	b.sendText(chatID, fmt.Sprintf("📚 <b>Материал сохранён и добавлен в индекс!</b>\nID: <code>%s</code>", html.EscapeString(out.Target)))
-}
-
 func (b *Bot) editOrSendHTML(chatID int64, msgID int, text string, markup tgbotapi.InlineKeyboardMarkup) {
 	if msgID > 0 {
 		edit := tgbotapi.NewEditMessageText(chatID, msgID, text)
 		edit.ParseMode = "HTML"
 		edit.ReplyMarkup = &markup
-		if _, err := b.api.Send(edit); err == nil {
+		if _, err := b.api.Send(edit); err == nil || strings.Contains(err.Error(), "message is not modified") {
 			return
 		}
 	}
@@ -586,9 +520,10 @@ type hubContextView struct {
 		DefenseRequired bool     `json:"defense_required"`
 	} `json:"assignments"`
 	Sessions []struct {
-		ID    string `json:"id"`
-		Title string `json:"title"`
-		Start string `json:"start"`
+		ID     string `json:"id"`
+		Title  string `json:"title"`
+		Start  string `json:"start"`
+		Status string `json:"status"`
 	} `json:"sessions"`
 	Proposals []struct {
 		ID     string `json:"id"`
@@ -625,15 +560,12 @@ type hubContextView struct {
 		PracticeCompleted bool   `json:"practice_completed"`
 		Date              string `json:"date"`
 	} `json:"progress"`
-	HandbookAssignments []struct {
-		Title       string `json:"title"`
-		URL         string `json:"url"`
-		PracticeURL string `json:"practice_url"`
-		Deadline    string `json:"deadline"`
-		Minutes     int    `json:"minutes"`
-	} `json:"handbook_assignments"`
-	Onboarding *struct {
+	HandbookAssignments []learningTopic `json:"handbook_assignments"`
+	Onboarding          *struct {
 		Goals             string   `json:"goals"`
+		Interests         []string `json:"interests"`
+		Timezone          string   `json:"timezone"`
+		ScheduleNotes     string   `json:"schedule_notes"`
 		WeeklyHours       *float64 `json:"weekly_hours"`
 		CompletedChapters []string `json:"completed_chapters"`
 	} `json:"onboarding"`
@@ -656,44 +588,57 @@ func (b *Bot) fetchContextView(ghLogin string) (*hubContextView, error) {
 func (b *Bot) showLearnerToday(chatID int64, ghLogin string, msgID int) {
 	v, err := b.fetchContextView(ghLogin)
 	if err != nil {
-		b.sendText(chatID, fmt.Sprintf("⚠️ Не удалось загрузить план на сегодня: %s", html.EscapeString(err.Error())))
+		b.sendText(chatID, "Не удалось загрузить «Сегодня». Попробуйте ещё раз.")
 		return
 	}
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("📅 <b>Сегодня (%s)</b>\n\n", html.EscapeString(v.Participant)))
-	if len(v.Goals) > 0 {
-		sb.WriteString("🎯 <b>Цели:</b> " + html.EscapeString(strings.Join(v.Goals, ", ")) + "\n")
+	text := "📅 <b>Сегодня</b>\n\n"
+	if len(v.HandbookAssignments) > 0 {
+		text += "<b>Следующий шаг:</b> " + esc(v.HandbookAssignments[0].Title) + "\n"
+	} else if len(v.Assignments) > 0 {
+		text += "<b>Текущее задание:</b> " + esc(v.Assignments[0].Title) + "\n"
 	}
-	sb.WriteString(fmt.Sprintf("📝 <b>Открытых заданий:</b> %d\n", len(v.Assignments)))
-	for i, a := range v.Assignments {
-		if i >= 4 {
+	text += fmt.Sprintf("Открытых заданий: %d · Отметок по темам: %d\n", len(v.HandbookAssignments)+len(v.Assignments), len(v.Progress))
+	for _, plan := range v.Plans {
+		if plan.Horizon == "day" && len(plan.Items) > 0 {
+			text += "План дня: " + esc(plan.Items[0].Title) + "\n"
 			break
 		}
-		sb.WriteString(fmt.Sprintf("• #%d %s — <i>%s</i>\n", a.Issue, html.EscapeString(a.Title), html.EscapeString(a.Status)))
 	}
-	if len(v.Sessions) > 0 {
-		sb.WriteString(fmt.Sprintf("\n🗓 <b>Ближайшие встречи:</b> %d\n", len(v.Sessions)))
-		for i, s := range v.Sessions {
-			if i >= 2 {
-				break
-			}
-			sb.WriteString(fmt.Sprintf("• %s (%s)\n", html.EscapeString(s.Title), html.EscapeString(s.Start)))
+	if len(v.Plans) == 0 {
+		text += "Учебный план пока не согласован. Обсудите направление с наставником.\n"
+	}
+	for _, p := range v.Progress {
+		if p.Status == "needs_review" {
+			text += "К повторению: " + esc(p.Title) + "\n"
+			break
 		}
 	}
-	if len(v.Proposals) > 0 {
-		sb.WriteString(fmt.Sprintf("\n🤝 <b>Ожидают вашего согласования:</b> %d\n", len(v.Proposals)))
+	var soon time.Time
+	var meeting string
+	for _, session := range v.Sessions {
+		start, err := time.Parse(time.RFC3339, session.Start)
+		if err == nil && session.Status == "confirmed" && (soon.IsZero() || start.Before(soon)) {
+			soon, meeting = start, session.Title
+		}
 	}
-	markup := tgbotapi.NewInlineKeyboardMarkup(
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("📝 Задания", "learn_tasks"),
-			tgbotapi.NewInlineKeyboardButtonData("🗓 Расписание", "learn_schedule"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🔁 Что повторить", "learn_rank"),
-			tgbotapi.NewInlineKeyboardButtonData("🏠 Главное меню", "learn_main"),
-		),
-	)
-	b.editOrSendHTML(chatID, msgID, sb.String(), markup)
+	if !soon.IsZero() {
+		zone := time.FixedZone("МСК", 3*3600)
+		if v.Onboarding != nil && v.Onboarding.Timezone != "" {
+			if loc, err := time.LoadLocation(v.Onboarding.Timezone); err == nil {
+				zone = loc
+			}
+		}
+		text += "Ближайшее занятие: " + esc(meeting) + " · " + esc(soon.In(zone).Format("02.01 15:04 MST")) + "\n"
+	}
+	rows := [][]tgbotapi.InlineKeyboardButton{
+		{learnButton("📖 Продолжить обучение", "learn_continue")},
+		{learnButton("📝 Мои задания", "learn_tasks"), learnButton("🔁 Повторение", "learn_rank")},
+		{learnButton("🗓 Расписание", "learn_schedule"), learnButton("🗺 Roadmap", "learn_road:0")},
+	}
+	if v.Onboarding == nil {
+		rows = append(rows, []tgbotapi.InlineKeyboardButton{learnButton("🚀 Настроить профиль", "learn_profile")})
+	}
+	b.editOrSendHTML(chatID, msgID, text, learningMenu(rows))
 }
 
 func (b *Bot) showLearnerTasksMenu(chatID int64, ghLogin string, msgID int) {
@@ -760,7 +705,7 @@ func (b *Bot) showLearnerAIMenu(chatID, userID int64, ghLogin string, msgID int)
 		model = b.hydrogen.Settings().ActiveModel
 		turns = b.hydrogen.LoadSession(userID, ghLogin).TurnCount
 	}
-	text := fmt.Sprintf("🧠 <b>Учебный AI — Antigravity Learning (Hydrogen)</b>\n\n"+
+	text := fmt.Sprintf("💬 <b>Наставник</b>\n\n"+
 		"• Модель: <code>%s</code>\n"+
 		"• Участник: <code>%s</code> (отдельная история: %d реплик)\n\n"+
 		"Просто напишите любой вопрос в чат — объясню тему, помогу с заданием, проверю понимание или подготовлю заявку в ChatGPT.",
@@ -771,8 +716,8 @@ func (b *Bot) showLearnerAIMenu(chatID, userID int64, ghLogin string, msgID int)
 			tgbotapi.NewInlineKeyboardButtonData("📄 Ответы ChatGPT", "learn_reports"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🔄 Сбросить диалог", "learn_ai_reset"),
-			tgbotapi.NewInlineKeyboardButtonData("🏠 Главное меню", "learn_main"),
+			tgbotapi.NewInlineKeyboardButtonData("🔄 Новый диалог", "learn_ai_reset"),
+			tgbotapi.NewInlineKeyboardButtonData("🧠 Проверить себя", "learn_quiz_check"),
 		),
 	)
 	b.editOrSendHTML(chatID, msgID, text, markup)
@@ -879,8 +824,8 @@ func (b *Bot) showLearnerMaterialsMenu(chatID int64, msgID int) {
 			tgbotapi.NewInlineKeyboardButtonData("➕ Добавить материал", "learn_ask_material"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("📖 Обзор курсов", "learn_mat_list"),
-			tgbotapi.NewInlineKeyboardButtonData("🏠 Главное меню", "learn_main"),
+			tgbotapi.NewInlineKeyboardButtonData("🎓 Курсы", "learn_mat_list"),
+			tgbotapi.NewInlineKeyboardButtonData("📖 Хендбуки", "learn_handbooks"),
 		),
 	)
 	b.editOrSendHTML(chatID, msgID, text, markup)
@@ -908,8 +853,8 @@ func (b *Bot) showLearnerScheduleMenu(chatID int64, ghLogin string, msgID int) {
 		}
 		sb.WriteString(fmt.Sprintf("\n🤝 План на согласовании: <b>%s</b>\n", html.EscapeString(p.Title)))
 		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("✅ Согласовать", "learn_appr_ok:"+p.ID+":"+p.Digest),
-			tgbotapi.NewInlineKeyboardButtonData("❌ Отклонить", "learn_appr_no:"+p.ID+":"+p.Digest),
+			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("✅ Принять план %d", i+1), "learn_appr_ok:"+p.ID+":"+shortRef(p.Digest)),
+			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("❌ Отклонить план %d", i+1), "learn_appr_no:"+p.ID+":"+shortRef(p.Digest)),
 		))
 	}
 	rows = append(rows,
@@ -1031,7 +976,7 @@ func (b *Bot) showLearnerReports(chatID int64, ghLogin string) {
 			}
 			sb.WriteString(fmt.Sprintf("• <code>%s</code> — <b>%s</b>\n  %s\n", rep.ID[:12], scoreStr, html.EscapeString(truncateRunes(rep.Summary, 100))))
 			rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-				tgbotapi.NewInlineKeyboardButtonData("📄 Оригинал "+rep.ID[:10], "learn_rep_"+rep.ID),
+				tgbotapi.NewInlineKeyboardButtonData("📄 Оригинал "+rep.ID[:10], "learn_rep_"+shortRef(rep.ID)),
 			))
 		}
 	} else {
@@ -1229,6 +1174,23 @@ func (b *Bot) handleLearnerAttachment(msg *IncomingMessage, ghLogin string) {
 	chatID := msg.Chat.ID
 	userID := msg.From.ID
 	caption := strings.TrimSpace(msg.Caption)
+	if st := b.popLearnerInput(userID); st != nil {
+		if st.Kind == "topic_proof" {
+			proof := "self_reported"
+			if len(msg.Photo) > 0 {
+				proof = "screenshot"
+				if caption == "" {
+					caption = "Скриншот результата приложен в Telegram."
+				}
+			}
+			if caption == "" {
+				caption = "Документ с результатом приложен в Telegram."
+			}
+			b.saveTopicProof(chatID, userID, ghLogin, st.Meta["ref"], caption, proof)
+			return
+		}
+		b.setLearnerInput(userID, st)
+	}
 	ref := ""
 	if len(msg.Photo) > 0 {
 		ref = "photo:" + msg.Photo[len(msg.Photo)-1].FileUniqueID
@@ -1336,9 +1298,24 @@ func (b *Bot) submitPlanApproval(chatID int64, ghLogin, rest, decision string) {
 	if !ok {
 		return
 	}
+	view, err := b.fetchContextView(ghLogin)
+	matched := false
+	if err == nil {
+		for _, proposal := range view.Proposals {
+			if proposal.ID == id && shortRef(proposal.Digest) == digest {
+				digest = proposal.Digest
+				matched = true
+				break
+			}
+		}
+	}
+	if !matched {
+		b.sendText(chatID, "Этот план изменился. Откройте расписание заново.")
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err := b.hubCli.CommandParticipant(ctx, ghLogin, "approval", learninghub.NewIdempotencyKey("appr"), map[string]any{
+	_, err = b.hubCli.CommandParticipant(ctx, ghLogin, "approval", learninghub.NewIdempotencyKey("appr"), map[string]any{
 		"id":       id,
 		"digest":   digest,
 		"decision": decision,
@@ -1411,14 +1388,18 @@ func (b *Bot) handleLearnerHydrogen(chatID, userID int64, ghLogin, prompt string
 		_, _ = b.api.Send(edit)
 	})
 
-	if sentWait.MessageID > 0 {
-		_, _ = b.api.Request(tgbotapi.NewDeleteMessage(chatID, sentWait.MessageID))
-	}
 	if err != nil {
-		b.sendText(chatID, fmt.Sprintf("⚠️ <b>Antigravity Learning (Hydrogen):</b> %s", html.EscapeString(err.Error())))
+		if sentWait.MessageID > 0 {
+			b.editOrSendHTML(chatID, sentWait.MessageID, "⚠️ Наставник не смог ответить. Попробуйте ещё раз.", learningMenu(nil))
+		} else {
+			b.sendText(chatID, "⚠️ Наставник не смог ответить. Попробуйте ещё раз.")
+		}
 		return
 	}
 
+	if sentWait.MessageID > 0 {
+		_, _ = b.api.Request(tgbotapi.NewDeleteMessage(chatID, sentWait.MessageID))
+	}
 	formatted := formatter.ConvertMarkdownToTelegramHTML(res.Reply)
 	b.sendHTMLChunked(chatID, formatted.HTMLText, nil, replyToMsgID)
 
@@ -1445,6 +1426,11 @@ func (b *Bot) registerPendingAction(userID int64, ghLogin string, act learninghu
 	defer b.learnStateMu.Unlock()
 	if b.learnPendingActions == nil {
 		b.learnPendingActions = make(map[string]*pendingHubAction)
+	}
+	for id, entry := range b.learnPendingActions {
+		if time.Now().After(entry.ExpiresAt) {
+			delete(b.learnPendingActions, id)
+		}
 	}
 	b.learnPendingActions[nonce] = &pendingHubAction{
 		UserID:    userID,

@@ -58,6 +58,8 @@ func newTestBot(t *testing.T, agyCalled *int32, tgReplies *[]string, mu *sync.Mu
 			_, _ = w.Write([]byte(`{"results":[{"id":"ML-REG-002","kind":"competency","title":"MSE","excerpt":"test"}]}`))
 		case "/api/context":
 			_, _ = w.Write([]byte(`{"participant":"` + r.Header.Get("X-Learning-Participant") + `","goals":["DS"],"priorities":[],"assignments":[]}`))
+		case "/api/rank":
+			_, _ = w.Write([]byte(`{"topics":[{"title":"Условный оператор","track":"python"}]}`))
 		case "/api/command/cloud_request":
 			_, _ = w.Write([]byte(`{"ok":true,"target":"req123"}`))
 		default:
@@ -164,7 +166,7 @@ func TestLearnerStrictlyIsolatedFromAntigravityAndServer(t *testing.T) {
 			ID:      "cb-" + cbData,
 			From:    &tgbotapi.User{ID: learnerID},
 			Data:    cbData,
-			Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: learnerID}, MessageID: 10},
+			Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: learnerID, Type: "private"}, MessageID: 10},
 		})
 	}
 
@@ -224,14 +226,14 @@ func TestLearnerStrictlyIsolatedFromAntigravityAndServer(t *testing.T) {
 		ID:      "cb-hijack",
 		From:    &tgbotapi.User{ID: otherID},
 		Data:    "learn_p_ok:" + nonce,
-		Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: otherID}, MessageID: 12},
+		Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: otherID, Type: "private"}, MessageID: 12},
 	})
 	// Nonce must still remain usable ONLY for its owner (violettanesterova)
 	b.handleCallback(&tgbotapi.CallbackQuery{
 		ID:      "cb-owner",
 		From:    &tgbotapi.User{ID: learnerID},
 		Data:    "learn_p_ok:" + nonce,
-		Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: learnerID}, MessageID: 13},
+		Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: learnerID, Type: "private"}, MessageID: 13},
 	})
 
 	mu.Lock()
@@ -251,5 +253,45 @@ func TestLearnerStrictlyIsolatedFromAntigravityAndServer(t *testing.T) {
 	}
 	if !foundConfirm {
 		t.Fatalf("expected owner server confirmation to succeed after rejecting hijack attempt, got replies: %v", replies)
+	}
+}
+
+func TestLearningNavigationPersistsModeAndKeepsCallbacksShort(t *testing.T) {
+	var engineer int32
+	var replies []string
+	var mu sync.Mutex
+	b, _ := newTestBot(t, &engineer, &replies, &mu)
+	labels := [][]string{{"📅 Сегодня", "🗺 Roadmap"}, {"💬 Наставник", "📚 Библиотека"}, {"👤 Профиль", "☰ Ещё"}}
+	kb := b.getLearnerKeyboard(true)
+	if len(kb.Keyboard) != len(labels) {
+		t.Fatalf("rows: %d", len(kb.Keyboard))
+	}
+	for i, row := range kb.Keyboard {
+		if len(row) != len(labels[i]) {
+			t.Fatalf("buttons: %v", row)
+		}
+		for j, button := range row {
+			if button.Text != labels[i][j] {
+				t.Fatalf("button: %q", button.Text)
+			}
+		}
+	}
+	const admin int64 = 100001
+	b.setAdminMode(admin, "learning")
+	b.adminMode = nil // Simulate process restart with the same configuration.
+	if !b.isAdminLearningMode(admin) {
+		t.Fatal("learning mode was not restored")
+	}
+	b.handleMessage(&IncomingMessage{Message: tgbotapi.Message{
+		Chat: &tgbotapi.Chat{ID: admin, Type: "private"}, From: &tgbotapi.User{ID: admin}, Text: "/today",
+	}})
+	if engineer != 0 {
+		t.Fatal("learning command escaped to the engineering agent")
+	}
+	if len("learn_appr_no:")+36+1+len(shortRef(strings.Repeat("a", 64))) > 64 {
+		t.Fatal("proposal callback exceeds Telegram limit")
+	}
+	if len("learn_rep_"+shortRef(strings.Repeat("b", 64))) > 64 {
+		t.Fatal("report callback exceeds Telegram limit")
 	}
 }

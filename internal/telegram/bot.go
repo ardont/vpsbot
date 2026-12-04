@@ -47,7 +47,6 @@ type Bot struct {
 	learnPrefs          *learninghub.PrefsStore
 	learnStateMu        sync.Mutex
 	learnInputs         map[int64]*learnerPromptState
-	learnPending        map[int64]map[string]string
 	learnPendingActions map[string]*pendingHubAction
 	adminReportRefs     map[string][2]string
 	adminModeMu         sync.RWMutex
@@ -254,7 +253,7 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		}
 
 		// Prevent restricted roles (learner/jobseeker) from leaking private context or accessing group AI
-		if b.auth.IsLearner(userID) || b.auth.IsJobseeker(userID) {
+		if b.auth.IsLearner(userID) || b.auth.IsJobseeker(userID) || b.isAdminLearningMode(userID) {
 			b.sendText(msg.Chat.ID, "🔒 Личный учебный кабинет доступен только в личных сообщениях с ботом.")
 			return
 		}
@@ -317,6 +316,21 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 	// 3b. Intercept Learner (Strict DS Learning Hub + Hydrogen only, no Antigravity/server/VPN/keys)
 	if b.auth.IsLearner(userID) {
 		b.handleLearnerMessage(msg)
+		return
+	}
+
+	if b.auth.IsAdmin(userID) && b.isAdminLearningMode(userID) && !strings.HasPrefix(text, "/hub_assign ") {
+		switch text {
+		case "⬅️ Учебный кабинет", "⚙️ Управление", "👥 Управление обучением", "🎓 Обучение", "🖥 SuperBot", "⬅️ Вернуться в SuperBot":
+			// Explicit mode changes are handled by the main switch.
+		default:
+			b.handleLearningSessionMessage(msg, true)
+			return
+		}
+	}
+
+	if b.auth.IsAdmin(userID) && b.getAdminMode(userID) == "cabinet" && (len(msg.Photo) > 0 || msg.Document != nil || msg.Voice != nil || msg.Audio != nil) {
+		b.sendPersistentKeyboard(msg.Chat.ID, "Для вложения выберите «Моё обучение» или SuperBot.")
 		return
 	}
 
@@ -395,10 +409,10 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 	case "🎓 Моё обучение":
 		if b.auth.IsAdmin(userID) {
 			b.setAdminMode(userID, "learning")
-			b.sendLearnerKeyboard(msg.Chat.ID, true, "🎓 <b>Режим переключён: Antigravity Learning (Hydrogen)</b>\n\nВсе учебные сообщения теперь идут в <b>Hydrogen (Gemini 4)</b>. Для возврата нажмите «⬅️ Вернуться в SuperBot».")
+			b.sendLearnerKeyboard(msg.Chat.ID, true, "🎓 <b>Режим переключён: Antigravity Learning (Hydrogen)</b>\n\nВсе учебные сообщения теперь идут в <b>Hydrogen (Gemini 4)</b>. Для возврата откройте «☰ Ещё» → «Учебный кабинет».")
 			return
 		}
-	case "🛠 Antigravity", "⬅️ Вернуться в SuperBot":
+	case "🛠 Antigravity", "🖥 SuperBot", "⬅️ Вернуться в SuperBot":
 		if b.auth.IsAdmin(userID) {
 			b.setAdminMode(userID, "engineer")
 			b.sendPersistentKeyboard(msg.Chat.ID, "🛠 <b>Режим переключён: Antigravity Engineer (SuperBot)</b>\n\nДоступен полный инженерный агент и управление VPS.")
@@ -410,8 +424,9 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			b.sendPersistentKeyboard(msg.Chat.ID, "🎓 <b>Учебный кабинет администратора</b>\nАктивный режим: <b>Выбор раздела обучения</b>")
 			return
 		}
-	case "👥 Управление обучением":
+	case "⚙️ Управление", "👥 Управление обучением":
 		if b.auth.IsAdmin(userID) {
+			b.setAdminMode(userID, "cabinet")
 			b.showAdminLearningManagement(msg.Chat.ID, 0)
 			return
 		}
@@ -433,9 +448,8 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		}
 	}
 
-	// If Admin is currently in explicit Learning mode, route learning buttons & free text to Hydrogen (never Engineer!)
-	if b.auth.IsAdmin(userID) && b.isAdminLearningMode(userID) && !strings.HasPrefix(text, "/") {
-		b.handleLearningSessionMessage(msg, true)
+	if b.auth.IsAdmin(userID) && b.getAdminMode(userID) == "cabinet" && !strings.HasPrefix(text, "/") {
+		b.sendPersistentKeyboard(msg.Chat.ID, "Выберите «Моё обучение», управление или явный переход в SuperBot.")
 		return
 	}
 
@@ -1230,10 +1244,19 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 		}
 	}()
 
+	if cb.Message == nil || cb.Message.Chat == nil || cb.From == nil {
+		answerCb("Откройте меню в личном чате с ботом.", true)
+		return
+	}
 	data := cb.Data
 	chatID := cb.Message.Chat.ID
 	userID := cb.From.ID
 	msgID := cb.Message.MessageID
+
+	if b.auth.IsAdmin(userID) && b.isAdminLearningMode(userID) && !strings.HasPrefix(data, "learn_") && !strings.HasPrefix(data, "adm_learn_") && !strings.HasPrefix(data, "adm_aicc_") && !strings.HasPrefix(data, "adm_rep_") {
+		answerCb("Для управления сервером явно переключитесь в SuperBot.", true)
+		return
+	}
 
 	// Process Group & User Management Callbacks (Admin only)
 	if b.handleGroupAndUserCallbacks(cb) {
@@ -1816,9 +1839,7 @@ func (b *Bot) getPersistentKeyboard(chatID int64) tgbotapi.ReplyKeyboardMarkup {
 		if b.isAdminLearningMode(chatID) {
 			return b.getLearnerKeyboard(true)
 		}
-		b.adminModeMu.RLock()
-		mode := b.adminMode[chatID]
-		b.adminModeMu.RUnlock()
+		mode := b.getAdminMode(chatID)
 		if mode == "cabinet" {
 			return b.getAdminLearningCabinetKeyboard()
 		}
