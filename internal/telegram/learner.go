@@ -625,6 +625,13 @@ type hubContextView struct {
 		PracticeCompleted bool   `json:"practice_completed"`
 		Date              string `json:"date"`
 	} `json:"progress"`
+	HandbookAssignments []struct {
+		Title       string `json:"title"`
+		URL         string `json:"url"`
+		PracticeURL string `json:"practice_url"`
+		Deadline    string `json:"deadline"`
+		Minutes     int    `json:"minutes"`
+	} `json:"handbook_assignments"`
 	Onboarding *struct {
 		Goals             string   `json:"goals"`
 		WeeklyHours       *float64 `json:"weekly_hours"`
@@ -696,8 +703,8 @@ func (b *Bot) showLearnerTasksMenu(chatID int64, ghLogin string, msgID int) {
 		return
 	}
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("📝 <b>Мои задания (%d):</b>\n\n", len(v.Assignments)))
-	if len(v.Assignments) == 0 {
+	sb.WriteString(fmt.Sprintf("📝 <b>Мои задания (%d):</b>\n\n", len(v.Assignments)+len(v.HandbookAssignments)))
+	if len(v.Assignments)+len(v.HandbookAssignments) == 0 {
 		sb.WriteString("Открытых заданий пока нет.\n")
 	} else {
 		for _, a := range v.Assignments {
@@ -707,6 +714,23 @@ func (b *Bot) showLearnerTasksMenu(chatID int64, ghLogin string, msgID int) {
 			}
 			sb.WriteString(fmt.Sprintf("• <b>#%d</b> %s — <i>%s</i>%s\n", a.Issue, html.EscapeString(a.Title), html.EscapeString(a.Status), def))
 		}
+	}
+	for i, task := range v.HandbookAssignments {
+		if i >= 5 {
+			sb.WriteString("Остальные параграфы доступны в дашборде.\n")
+			break
+		}
+		sb.WriteString(fmt.Sprintf("• 📖 <b>%s</b> · %d мин", html.EscapeString(task.Title), task.Minutes))
+		if task.Deadline != "" {
+			sb.WriteString(" · до " + html.EscapeString(task.Deadline))
+		}
+		if strings.HasPrefix(task.URL, "https://") {
+			sb.WriteString(" · <a href=\"" + html.EscapeString(task.URL) + "\">теория</a>")
+		}
+		if strings.HasPrefix(task.PracticeURL, "https://") {
+			sb.WriteString(" · <a href=\"" + html.EscapeString(task.PracticeURL) + "\">практика</a>")
+		}
+		sb.WriteString("\n")
 	}
 	markup := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
@@ -1181,7 +1205,7 @@ func (b *Bot) evaluateAndRecordQuizAnswer(chatID, userID int64, ghLogin string, 
 
 func (b *Bot) handleLearnerContinue(chatID, userID int64, ghLogin string) {
 	v, err := b.fetchContextView(ghLogin)
-	if err == nil && v.Onboarding == nil && len(v.Assignments) == 0 && len(v.Progress) == 0 {
+	if err == nil && v.Onboarding == nil && len(v.Assignments) == 0 && len(v.HandbookAssignments) == 0 && len(v.Progress) == 0 {
 		markup := tgbotapi.NewInlineKeyboardMarkup(
 			tgbotapi.NewInlineKeyboardRow(
 				tgbotapi.NewInlineKeyboardButtonData("🚀 Начать Onboarding", "learn_onboarding"),
@@ -1496,7 +1520,7 @@ func (b *Bot) sendHubDashboardEntry(chatID int64, ghLogin string, assign bool) {
 	label := "🔐 Войти в дашборд (" + ghLogin + ")"
 	if assign {
 		targetURL += "#assign"
-		label = "📌 Назначить из учебного плана"
+		label = "📌 Открыть мастер назначения"
 	}
 	markup := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
