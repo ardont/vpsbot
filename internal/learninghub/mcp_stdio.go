@@ -132,6 +132,12 @@ func dispatchMCP(cli *Client, participant string, req mcpRequest) mcpResponse {
 
 func mcpToolSpecs() []map[string]any {
 	t := func(name, desc string, props map[string]any, req []string) map[string]any {
+		if props == nil {
+			props = map[string]any{}
+		}
+		if req == nil {
+			req = []string{}
+		}
 		return map[string]any{
 			"name":        name,
 			"description": desc,

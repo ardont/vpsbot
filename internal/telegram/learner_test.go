@@ -133,8 +133,33 @@ func TestLearnerStrictlyIsolatedFromAntigravityAndServer(t *testing.T) {
 		})
 	}
 
-	// Verify callbacks outside learn_* (including admin AI Control Center) are blocked
-	for _, cbData := range []string{"act_log_omniroute", "adm_role_100002_admin", "adm_aicc_hydrogen", "adm_learn_menu"} {
+	// Group chats and /register MUST NOT expose Antigravity or elevate RoleLearner
+	b.handleMessage(&IncomingMessage{
+		Message: tgbotapi.Message{
+			Chat: &tgbotapi.Chat{ID: -100999888, Type: "supergroup", Title: "Study Group"},
+			From: &tgbotapi.User{ID: learnerID, UserName: "violetta"},
+			Text: "@" + b.api.Self.UserName + " /services",
+		},
+	})
+	b.handleMessage(&IncomingMessage{
+		Message: tgbotapi.Message{
+			Chat: &tgbotapi.Chat{ID: learnerID, Type: "private"},
+			From: &tgbotapi.User{ID: learnerID, UserName: "violetta"},
+			Text: "/register abc123",
+		},
+	})
+	// Photo attachment by learner stays isolated inside learning handler (never enters engineer handleIncomingPhoto)
+	b.handleMessage(&IncomingMessage{
+		Message: tgbotapi.Message{
+			Chat:    &tgbotapi.Chat{ID: learnerID, Type: "private"},
+			From:    &tgbotapi.User{ID: learnerID, UserName: "violetta"},
+			Caption: "Прошёл Python 2.2",
+			Photo:   []tgbotapi.PhotoSize{{FileID: "f1", FileUniqueID: "u1", Width: 100, Height: 100}},
+		},
+	})
+
+	// Verify callbacks outside learn_* (including group callbacks and admin AI Control Center) are blocked
+	for _, cbData := range []string{"act_log_omniroute", "adm_role_100002_admin", "adm_aicc_hydrogen", "adm_learn_menu", "grp_allow_-100999888_100002", "grp_todo_-100999888"} {
 		b.handleCallback(&tgbotapi.CallbackQuery{
 			ID:      "cb-" + cbData,
 			From:    &tgbotapi.User{ID: learnerID},

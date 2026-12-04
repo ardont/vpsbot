@@ -575,6 +575,14 @@ func (h *Hydrogen) EnsureSandboxFor(githubLogin string) (string, string, error) 
 	}
 	for _, userDir := range []string{
 		cliDir, agDir, tmpDir, cacheDir, xdgCfgDir, localShare,
+		filepath.Join(gemDir, "logs"),
+		filepath.Join(cfgDir, "projects"),
+		filepath.Join(cfgDir, "plugins"),
+		filepath.Join(agDir, "conversations"),
+		filepath.Join(agDir, "annotations"),
+		filepath.Join(agDir, "cache"),
+		filepath.Join(agDir, "presence"),
+		filepath.Join(agDir, "implicit"),
 		mcpSchemaDir, filepath.Join(mcpSchemaDir, "learninghub"),
 		filepath.Join(cliDir, "log"), filepath.Join(cliDir, "crashes"),
 		filepath.Join(cliDir, "projects"), filepath.Join(cliDir, "sessions"),
@@ -583,6 +591,16 @@ func (h *Hydrogen) EnsureSandboxFor(githubLogin string) (string, string, error) 
 		if err := noFollowEnsureDir(userDir, 0700, runtimeUID, runtimeGID); err != nil {
 			return "", "", err
 		}
+	}
+
+	// Ensure root-owned cfgDir/config.json exists empty if missing (so agy never fails trying to create config/config.json)
+	cfgJsonPath := filepath.Join(cfgDir, "config.json")
+	if _, err := os.Lstat(cfgJsonPath); os.IsNotExist(err) {
+		_ = noFollowWriteFile(cfgJsonPath, []byte("{}\n"), 0640, cfgOwnerUID, cfgOwnerGID)
+	}
+	migratedPath := filepath.Join(cfgDir, ".migrated")
+	if _, err := os.Lstat(migratedPath); os.IsNotExist(err) {
+		_ = noFollowWriteFile(migratedPath, []byte("1\n"), 0640, cfgOwnerUID, cfgOwnerGID)
 	}
 
 	// 1. Sync ONLY bare antigravity OAuth tokens strictly without following symlinks

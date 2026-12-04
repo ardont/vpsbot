@@ -253,6 +253,12 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			msg.Text = text
 		}
 
+		// Prevent restricted roles (learner/jobseeker) from leaking private context or accessing group AI
+		if b.auth.IsLearner(userID) || b.auth.IsJobseeker(userID) {
+			b.sendText(msg.Chat.ID, "🔒 Личный учебный кабинет доступен только в личных сообщениях с ботом.")
+			return
+		}
+
 		// Check if user is allowed in this group
 		if !b.groups.IsUserAllowed(msg.Chat.ID, userID, b.auth.IsAdmin(userID), b.auth.IsAuthorized(userID)) {
 			accessDenied := "🔒 <b>Доступ ограничен</b>\nВ этой группе использование бота ограничено администратором."

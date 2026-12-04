@@ -211,6 +211,60 @@ func TestHydrogenModelPolicySandboxAndIsolation(t *testing.T) {
 	if _, err := h.Ask(context.Background(), 100002, "violettanesterova", "Привет", nil); err == nil {
 		t.Fatal("expected error while Hydrogen is paused")
 	}
+	h.TogglePaused()
+
+	// Concurrent requests with MaxConcurrent=1 must serialize cleanly, minting distinct turn_tokens AFTER queue wait and revoking after turn
+	var revokedCount int32
+	var mintedSeq int32
+	hubConcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/operator/turn_token":
+			n := atomic.AddInt32(&mintedSeq, 1)
+			login := r.Header.Get("X-Learning-Participant")
+			_, _ = w.Write([]byte(`{"ok":true,"token":"lht_` + login + `_` + string(rune('0'+n)) + `"}`))
+		case "/api/operator/revoke_turn_token":
+			atomic.AddInt32(&revokedCount, 1)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer hubConcSrv.Close()
+	h.hub = NewClient(hubConcSrv.URL, "op-token-super-secret")
+	h.SetMaxConcurrent(1)
+
+	var concurrentInFlight int32
+	var maxObservedConcurrent int32
+	h.runner = func(ctx context.Context, runAsUser, bin string, args []string, env []string, cwd string) ([]byte, []byte, error) {
+		cur := atomic.AddInt32(&concurrentInFlight, 1)
+		if cur > atomic.LoadInt32(&maxObservedConcurrent) {
+			atomic.StoreInt32(&maxObservedConcurrent, cur)
+		}
+		defer atomic.AddInt32(&concurrentInFlight, -1)
+		resp, _ := json.Marshal(map[string]any{"conversation_id": "c-" + runAsUser, "status": "SUCCESS", "response": "ok " + runAsUser})
+		return resp, nil, nil
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		_, e := h.Ask(context.Background(), 100002, "violettanesterova", "Q1", nil)
+		errCh <- e
+	}()
+	go func() {
+		_, e := h.Ask(context.Background(), 100003, "zaharoleynikov1", "Q2", nil)
+		errCh <- e
+	}()
+	for i := 0; i < 2; i++ {
+		if e := <-errCh; e != nil {
+			t.Fatalf("concurrent Ask %d failed: %v", i, e)
+		}
+	}
+	if maxObservedConcurrent != 1 {
+		t.Fatalf("expected MaxConcurrent=1 strictly serialized, saw %d", maxObservedConcurrent)
+	}
+	if atomic.LoadInt32(&revokedCount) != 2 {
+		t.Fatalf("expected both turn tokens revoked cleanly, got %d", revokedCount)
+	}
 }
 
 func TestLearningMCPStdioBindsTurnTokenAndStagesConfirmations(t *testing.T) {
@@ -250,6 +304,7 @@ func TestLearningMCPStdioBindsTurnTokenAndStagesConfirmations(t *testing.T) {
 
 	in := strings.NewReader(
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}` + "\n" +
+			`{"jsonrpc":"2.0","id":10,"method":"tools/list","params":{}}` + "\n" +
 			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hub_get_context","arguments":{}}}` + "\n" +
 			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hub_mark_progress","arguments":{"topic_id":"YH-PYTHON-2-2","title":"2.2 Условия","statement":"Прошёл 2.2"}}}` + "\n" +
 			// Attempt to bypass confirmation via LLM argument confirmed_by_participant=true MUST ONLY STAGE, NEVER POST!
@@ -258,6 +313,9 @@ func TestLearningMCPStdioBindsTurnTokenAndStagesConfirmations(t *testing.T) {
 	var out bytes.Buffer
 	if err := serveLearningMCPStdio(in, &out); err != nil {
 		t.Fatalf("MCP stdio failed: %v", err)
+	}
+	if strings.Contains(out.String(), `"required":null`) {
+		t.Fatalf("JSON Schema 2020-12 violation: tools/list must never emit required:null (disables tools in agy): %s", out.String())
 	}
 	if !strings.Contains(out.String(), `zaharoleynikov1`) {
 		t.Fatalf("expected participant context in MCP output, got %s", out.String())
