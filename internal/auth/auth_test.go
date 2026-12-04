@@ -84,3 +84,33 @@ func TestAuthStore_Workflow(t *testing.T) {
 	}
 }
 
+func TestAuthStore_LearnerBindingsPreserveAdmin(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "users.json")
+	adminID := int64(100001)
+	learnerID := int64(100002)
+
+	s1, err := auth.NewStore(dbPath, adminID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.BindGitHubLogin(adminID, "ardont", auth.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.BindGitHubLogin(learnerID, "violettanesterova", auth.RoleLearner); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reload store: master admin GitHubLogin must NOT be wiped
+	s2, err := auth.NewStore(dbPath, adminID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s2.IsAdmin(adminID) || s2.GetGitHubLogin(adminID) != "ardont" {
+		t.Fatalf("expected admin ardont preserved, got admin=%v login=%q", s2.IsAdmin(adminID), s2.GetGitHubLogin(adminID))
+	}
+	if !s2.IsLearner(learnerID) || s2.IsAdmin(learnerID) || s2.GetGitHubLogin(learnerID) != "violettanesterova" {
+		t.Fatalf("expected learner violettanesterova isolated, got learner=%v admin=%v login=%q", s2.IsLearner(learnerID), s2.IsAdmin(learnerID), s2.GetGitHubLogin(learnerID))
+	}
+}
+

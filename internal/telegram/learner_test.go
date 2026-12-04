@@ -1,0 +1,192 @@
+package telegram
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+	"vpsbot/internal/antigravity"
+	"vpsbot/internal/auth"
+	"vpsbot/internal/cgroups"
+	"vpsbot/internal/config"
+	"vpsbot/internal/projects"
+	"vpsbot/internal/sysinfo"
+)
+
+func newTestBot(t *testing.T, agyCalled *int32, tgReplies *[]string, mu *sync.Mutex) (*Bot, *auth.Store) {
+	t.Helper()
+	tmp := t.TempDir()
+
+	// Mock Telegram Bot API
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if txt := r.FormValue("text"); txt != "" {
+			mu.Lock()
+			*tgReplies = append(*tgReplies, txt)
+			mu.Unlock()
+		}
+		if strings.HasSuffix(r.URL.Path, "/getMe") {
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"Karita","username":"karita_test_bot"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":42}}`))
+	}))
+	t.Cleanup(tgSrv.Close)
+
+	botAPI, err := tgbotapi.NewBotAPIWithAPIEndpoint("123:test", tgSrv.URL+"/bot%s/%s")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mock Antigravity agy-pilot: MUST NEVER be called by RoleLearner!
+	agySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(agyCalled, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(agySrv.Close)
+
+	// Mock Learning Hub
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/search":
+			_, _ = w.Write([]byte(`{"results":[{"id":"ML-REG-002","kind":"competency","title":"MSE","excerpt":"test"}]}`))
+		case "/api/context":
+			_, _ = w.Write([]byte(`{"participant":"` + r.Header.Get("X-Learning-Participant") + `","goals":["DS"],"priorities":[],"assignments":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(hubSrv.Close)
+
+	authStore, err := auth.NewStore(filepath.Join(tmp, "users.json"), 100001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = authStore.BindGitHubLogin(100001, "ardont", auth.RoleAdmin)
+	_ = authStore.BindGitHubLogin(100002, "violettanesterova", auth.RoleLearner)
+	_ = authStore.BindGitHubLogin(100003, "zaharoleynikov1", auth.RoleLearner)
+
+	groupStore, _ := auth.NewGroupStore(filepath.Join(tmp, "groups.json"), 100001)
+	projMgr, _ := projects.NewManager(filepath.Join(tmp, "projects.json"), tmp)
+
+	cfg := &config.Config{
+		TelegramBotToken:     "123:test",
+		TelegramAdminID:      100001,
+		AntigravityAPIURL:    agySrv.URL,
+		HubBaseURL:           hubSrv.URL,
+		HubOperatorToken:     strings.Repeat("o", 32),
+		HubBootstrapToken:    strings.Repeat("a", 32),
+		HubPublicOrigin:      "https://hub.example.test",
+		HydrogenAgyBin:       "/bin/true",
+		HydrogenSandboxHome:  filepath.Join(tmp, "sandbox"),
+		HydrogenModel:        "gemini-4-hydrogen-medium",
+		HydrogenSettingsFile: filepath.Join(tmp, "h_settings.json"),
+		HydrogenSessionsDir:  filepath.Join(tmp, "hydro_sess"),
+		HydrogenDeliveryFile: filepath.Join(tmp, "deliveries.json"),
+		LearningPrefsFile:    filepath.Join(tmp, "prefs.json"),
+	}
+
+	b := New(botAPI, cfg, authStore, sysinfo.New(tmp), cgroups.New("x-ui.service", "omniroute.service"), antigravity.NewClient(agySrv.URL), projMgr, groupStore)
+	b.sessionsFile = filepath.Join(tmp, "sessions.json")
+	return b, authStore
+}
+
+func TestLearnerStrictlyIsolatedFromAntigravityAndServer(t *testing.T) {
+	var agyCalled int32
+	var replies []string
+	var mu sync.Mutex
+	b, _ := newTestBot(t, &agyCalled, &replies, &mu)
+
+	learnerID := int64(100002)
+	dangerousInputs := []string{
+		"/services",
+		"/setkey groq abc",
+		"/user_setup",
+		"/radar",
+		"/hub_assign 1 ardont test",
+		"📊 Статус",
+		"🔄 Рестарт VPN",
+		"📋 Логи",
+		"🛡 Защита",
+		"📬 Почта",
+		"🛠 Antigravity",
+		"🖥 Сервер",
+		"🤖 AI Control Center",
+		"👥 Управление обучением",
+	}
+
+	for _, txt := range dangerousInputs {
+		b.handleMessage(&IncomingMessage{
+			Message: tgbotapi.Message{
+				Chat: &tgbotapi.Chat{ID: learnerID, Type: "private"},
+				From: &tgbotapi.User{ID: learnerID, UserName: "violetta"},
+				Text: txt,
+			},
+		})
+	}
+
+	// Verify callbacks outside learn_* (including admin AI Control Center) are blocked
+	for _, cbData := range []string{"act_log_omniroute", "adm_role_100002_admin", "adm_aicc_hydrogen", "adm_learn_menu"} {
+		b.handleCallback(&tgbotapi.CallbackQuery{
+			ID:      "cb-" + cbData,
+			From:    &tgbotapi.User{ID: learnerID},
+			Data:    cbData,
+			Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: learnerID}, MessageID: 10},
+		})
+	}
+
+	if atomic.LoadInt32(&agyCalled) != 0 {
+		t.Fatalf("Antigravity Engineer was called %d times by RoleLearner!", agyCalled)
+	}
+
+	// Verify Admin explicit mode switch between learning and engineer
+	adminID := int64(100001)
+	b.handleMessage(&IncomingMessage{
+		Message: tgbotapi.Message{
+			Chat: &tgbotapi.Chat{ID: adminID, Type: "private"},
+			From: &tgbotapi.User{ID: adminID, UserName: "ardont"},
+			Text: "🎓 Моё обучение",
+		},
+	})
+	if !b.isAdminLearningMode(adminID) {
+		t.Fatal("expected admin to be in learning mode")
+	}
+	b.handleMessage(&IncomingMessage{
+		Message: tgbotapi.Message{
+			Chat: &tgbotapi.Chat{ID: adminID, Type: "private"},
+			From: &tgbotapi.User{ID: adminID, UserName: "ardont"},
+			Text: "🛠 Antigravity",
+		},
+	})
+	if b.isAdminLearningMode(adminID) {
+		t.Fatal("expected admin to return to engineer mode")
+	}
+
+	// Allowed learner menu & search commands must work cleanly via Hub API without LLM
+	for _, txt := range []string{"📅 Сегодня", "📝 Задания", "/search ML-REG-002"} {
+		b.handleMessage(&IncomingMessage{
+			Message: tgbotapi.Message{
+				Chat: &tgbotapi.Chat{ID: learnerID, Type: "private"},
+				From: &tgbotapi.User{ID: learnerID, UserName: "violetta"},
+				Text: txt,
+			},
+		})
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	foundSearch := false
+	for _, r := range replies {
+		if strings.Contains(r, "ML-REG-002") {
+			foundSearch = true
+		}
+	}
+	if !foundSearch {
+		t.Fatalf("expected learner /search result, got replies: %v", replies)
+	}
+}

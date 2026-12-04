@@ -1,0 +1,578 @@
+package telegram
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"html"
+	"net/http"
+	"strings"
+	"time"
+
+	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+	"vpsbot/internal/learninghub"
+)
+
+func (b *Bot) getAdminPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
+	keyboard := tgbotapi.NewReplyKeyboard(
+		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("🎓 Моё обучение"),
+			tgbotapi.NewKeyboardButton("👥 Управление обучением"),
+		),
+		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("🤖 AI Control Center"),
+			tgbotapi.NewKeyboardButton("🌐 Дашборд"),
+		),
+		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("🖥 Сервер"),
+			tgbotapi.NewKeyboardButton("🛠 Antigravity"),
+		),
+	)
+	keyboard.ResizeKeyboard = true
+	keyboard.InputFieldPlaceholder = "Задача Antigravity Engineer или управление..."
+	return keyboard
+}
+
+func (b *Bot) isAdminLearningMode(userID int64) bool {
+	b.adminModeMu.RLock()
+	defer b.adminModeMu.RUnlock()
+	return b.adminMode[userID] == "learning"
+}
+
+func (b *Bot) setAdminMode(userID int64, mode string) {
+	b.adminModeMu.Lock()
+	defer b.adminModeMu.Unlock()
+	if b.adminMode == nil {
+		b.adminMode = make(map[int64]string)
+	}
+	b.adminMode[userID] = mode
+}
+
+// handleAdminLearningCallback handles admin-only Learning Hub & AI Control Center callbacks.
+func (b *Bot) handleAdminLearningCallback(cb *tgbotapi.CallbackQuery, answerCb func(string, bool)) bool {
+	data := cb.Data
+	if !strings.HasPrefix(data, "adm_learn_") && !strings.HasPrefix(data, "adm_aicc_") && !strings.HasPrefix(data, "adm_rep_") {
+		return false
+	}
+	userID := cb.From.ID
+	if !b.auth.IsAdmin(userID) && userID != b.cfg.TelegramAdminID {
+		answerCb("🔒 Только для администратора.", true)
+		return true
+	}
+
+	chatID := cb.Message.Chat.ID
+	msgID := cb.Message.MessageID
+	answerCb("", false)
+
+	switch {
+	case data == "adm_learn_menu":
+		b.showAdminLearningManagement(chatID, msgID)
+	case data == "adm_learn_members":
+		b.showAdminHubMembers(chatID)
+	case data == "adm_learn_progress":
+		b.showAdminTeamProgress(chatID)
+	case data == "adm_learn_assign":
+		b.sendText(chatID, "📌 <b>Назначение задания:</b>\nОтправьте команду:\n<code>/hub_assign &lt;Issue&gt; &lt;github_login&gt; &lt;Название&gt;</code>")
+	case data == "adm_learn_proposals":
+		b.showAdminProposals(chatID)
+	case data == "adm_aicc_menu":
+		b.showAIControlCenter(chatID, msgID)
+	case data == "adm_aicc_queue":
+		b.showAdminCloudQueue(chatID)
+	case data == "adm_aicc_sync":
+		b.runAdminHubSync(chatID)
+	case data == "adm_aicc_hydrogen":
+		b.showHydrogenControlPanel(chatID, msgID)
+	case data == "adm_aicc_policy":
+		b.sendText(chatID, "📜 <b>Политика моделей ChatGPT Work:</b>\n• Economy: GPT-6 Luna или GPT-6.1 Sol (1 пакет/сутки)\n• Balanced: GPT-6.1 Sol / GPT-6.2 Sol\n• Intensive: GPT-6.2 Sol на PR\n• Astra и доплаты запрещены.")
+	case data == "adm_aicc_h_low":
+		b.setHydrogenModelAndRefresh(chatID, msgID, learninghub.ModelHydrogenLow)
+	case data == "adm_aicc_h_med":
+		b.setHydrogenModelAndRefresh(chatID, msgID, learninghub.ModelHydrogenMedium)
+	case data == "adm_aicc_h_high":
+		b.setHydrogenModelAndRefresh(chatID, msgID, learninghub.ModelHydrogenHigh)
+	case data == "adm_aicc_h_xhigh":
+		b.setHydrogenModelAndRefresh(chatID, msgID, learninghub.ModelHydrogenXHigh)
+	case data == "adm_aicc_h_toggle_xhigh":
+		if b.hydrogen != nil {
+			b.hydrogen.ToggleXHigh()
+		}
+		b.showHydrogenControlPanel(chatID, msgID)
+	case data == "adm_aicc_h_pause":
+		if b.hydrogen != nil {
+			b.hydrogen.TogglePaused()
+		}
+		b.showHydrogenControlPanel(chatID, msgID)
+	case data == "adm_aicc_h_conc1":
+		if b.hydrogen != nil {
+			b.hydrogen.SetMaxConcurrent(1)
+		}
+		b.showHydrogenControlPanel(chatID, msgID)
+	case data == "adm_aicc_h_conc2":
+		if b.hydrogen != nil {
+			b.hydrogen.SetMaxConcurrent(2)
+		}
+		b.showHydrogenControlPanel(chatID, msgID)
+	case data == "adm_aicc_h_reset_all":
+		if b.hydrogen != nil {
+			for _, u := range b.auth.ListUsers() {
+				if u.GitHubLogin != "" {
+					_ = b.hydrogen.ResetSession(u.ID)
+				}
+			}
+		}
+		b.sendText(chatID, "🔄 Все учебные сессии Hydrogen сброшены (прогресс в Hub сохранён).")
+	case strings.HasPrefix(data, "adm_rep_ref_ok:"):
+		key := strings.TrimPrefix(data, "adm_rep_ref_ok:")
+		b.learnStateMu.Lock()
+		ref, exists := b.adminReportRefs[key]
+		b.learnStateMu.Unlock()
+		if !exists {
+			b.sendText(chatID, "⚠️ Заявка не найдена в кэше уведомлений (проверьте в веб-дашборде).")
+			return true
+		}
+		b.confirmIncomingReportAdmin(chatID, ref[0], ref[1])
+	case strings.HasPrefix(data, "adm_rep_ok:"):
+		rest := strings.TrimPrefix(data, "adm_rep_ok:")
+		reqID, commitSha, ok := strings.Cut(rest, ":")
+		if ok {
+			b.confirmIncomingReportAdmin(chatID, reqID, commitSha)
+		}
+	case strings.HasPrefix(data, "adm_rep_no:"):
+		reqID := strings.TrimPrefix(data, "adm_rep_no:")
+		b.sendText(chatID, fmt.Sprintf("❎ Отчёт по заявке <code>%s</code> отклонён администратором (импорт не выполнен).", html.EscapeString(reqID)))
+	}
+	return true
+}
+
+func (b *Bot) showAdminLearningManagement(chatID int64, msgID int) {
+	text := "👥 <b>Управление обучением DS Learning Hub</b>\n\nУправление участниками, привязками, заданиями, планами и успеваемостью:"
+	markup := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("👤 Участники и привязки", "adm_learn_members"),
+			tgbotapi.NewInlineKeyboardButtonData("🛡 Роли SuperBot", "menu_users"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("📌 Назначить задание", "adm_learn_assign"),
+			tgbotapi.NewInlineKeyboardButtonData("🤝 Планы и согласования", "adm_learn_proposals"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("📊 Общая успеваемость", "adm_learn_progress"),
+			tgbotapi.NewInlineKeyboardButtonData("🔙 Главное меню", "menu_main"),
+		),
+	)
+	b.editOrSendHTML(chatID, msgID, text, markup)
+}
+
+func (b *Bot) showAIControlCenter(chatID int64, msgID int) {
+	text := "🤖 <b>AI Control Center</b>\n\nУправление очередью ChatGPT, импортом отчётов, зеркалом GitHub и учебным Hydrogen (Gemini 4):"
+	markup := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🧠 Hydrogen (Gemini 4)", "adm_aicc_hydrogen"),
+			tgbotapi.NewInlineKeyboardButtonData("☁️ Очередь ChatGPT", "adm_aicc_queue"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔄 Синхронизировать GitHub", "adm_aicc_sync"),
+			tgbotapi.NewInlineKeyboardButtonData("📜 Политика моделей", "adm_aicc_policy"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔙 Главное меню", "menu_main"),
+		),
+	)
+	b.editOrSendHTML(chatID, msgID, text, markup)
+}
+
+func (b *Bot) showHydrogenControlPanel(chatID int64, msgID int) {
+	if b.hydrogen == nil {
+		b.sendText(chatID, "⚠️ Модуль Hydrogen не инициализирован.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	st := b.hydrogen.Status(ctx)
+
+	avail := "не обнаружены"
+	if len(st.AvailableModels) > 0 {
+		avail = strings.Join(st.AvailableModels, ", ")
+	}
+	agyBadge := "❌ недоступен"
+	if st.AgyAvailable {
+		agyBadge = "✅ доступен"
+	}
+	pauseBtn := "⏸ Пауза Hydrogen"
+	statusStr := "🟢 Активен"
+	if st.Paused {
+		pauseBtn = "▶️ Возобновить Hydrogen"
+		statusStr = "⏸ Приостановлен"
+	}
+	xhighStr := "🔒 запрещён"
+	if st.AllowXHigh {
+		xhighStr = "🔓 разрешён"
+	}
+	lastErr := "нет"
+	if st.LastError != "" {
+		lastErr = truncateRunes(st.LastError, 120)
+	}
+
+	text := fmt.Sprintf("🧠 <b>Управление Hydrogen (Gemini 4)</b>\n\n"+
+		"• Статус: <b>%s</b>\n"+
+		"• Бинарник agy: %s\n"+
+		"• Доступные модели: <code>%s</code>\n"+
+		"• Активная модель: <code>%s</code>\n"+
+		"• Режим XHigh: %s\n"+
+		"• Параллельность: <b>%d</b> (в работе: %d, в очереди: %d)\n"+
+		"• Сессий с историей: <b>%d</b> | Всего запросов: <b>%d</b>\n"+
+		"• Длительность последнего запроса: <b>%d мс</b>\n"+
+		"• Последняя ошибка: <i>%s</i>",
+		statusStr, agyBadge, html.EscapeString(avail), html.EscapeString(st.DefaultModel),
+		xhighStr, st.MaxConcurrent, st.InFlight, st.Queued,
+		st.ActiveSessions, st.TotalRequests, st.LastDurationMs, html.EscapeString(lastErr))
+
+	markup := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("Low", "adm_aicc_h_low"),
+			tgbotapi.NewInlineKeyboardButtonData("Medium", "adm_aicc_h_med"),
+			tgbotapi.NewInlineKeyboardButtonData("High", "adm_aicc_h_high"),
+			tgbotapi.NewInlineKeyboardButtonData("XHigh", "adm_aicc_h_xhigh"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔐 XHigh: "+xhighStr, "adm_aicc_h_toggle_xhigh"),
+			tgbotapi.NewInlineKeyboardButtonData(pauseBtn, "adm_aicc_h_pause"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("Лимит: 1", "adm_aicc_h_conc1"),
+			tgbotapi.NewInlineKeyboardButtonData("Лимит: 2", "adm_aicc_h_conc2"),
+			tgbotapi.NewInlineKeyboardButtonData("🔄 Сброс сессий", "adm_aicc_h_reset_all"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔙 AI Control Center", "adm_aicc_menu"),
+		),
+	)
+	b.editOrSendHTML(chatID, msgID, text, markup)
+}
+
+func (b *Bot) setHydrogenModelAndRefresh(chatID int64, msgID int, model string) {
+	if b.hydrogen == nil {
+		return
+	}
+	if err := b.hydrogen.SetModel(model); err != nil {
+		b.sendText(chatID, fmt.Sprintf("⚠️ %s", html.EscapeString(err.Error())))
+		return
+	}
+	b.showHydrogenControlPanel(chatID, msgID)
+}
+
+func (b *Bot) showAdminHubMembers(chatID int64) {
+	var sb strings.Builder
+	sb.WriteString("👤 <b>Привязки Telegram ↔ GitHub:</b>\n\n")
+	for _, u := range b.auth.ListUsers() {
+		gh := u.GitHubLogin
+		if gh == "" {
+			gh = "— (не привязан к Hub)"
+		}
+		sb.WriteString(fmt.Sprintf("• <code>%d</code> | роль <b>%s</b> | GitHub: <code>%s</code>\n", u.ID, html.EscapeString(string(u.Role)), html.EscapeString(gh)))
+	}
+	b.sendText(chatID, sb.String())
+}
+
+func (b *Bot) showAdminTeamProgress(chatID int64) {
+	if b.hubAdmin == nil || !b.hubAdmin.Enabled() {
+		b.sendText(chatID, "⚠️ HUB_BOOTSTRAP_TOKEN не настроен.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	raw, err := b.hubAdmin.Dashboard(ctx)
+	if err != nil {
+		b.sendText(chatID, fmt.Sprintf("⚠️ %s", html.EscapeString(err.Error())))
+		return
+	}
+	var dash struct {
+		Stats struct {
+			Open      int `json:"open"`
+			Completed int `json:"completed"`
+		} `json:"stats"`
+		Sync struct {
+			Mode        string `json:"mode"`
+			Head        string `json:"head"`
+			LastSuccess string `json:"last_success"`
+			Error       string `json:"error"`
+		} `json:"sync"`
+		Cloud struct {
+			Requests []any `json:"requests"`
+			Reports  []any `json:"reports"`
+		} `json:"cloud"`
+	}
+	_ = json.Unmarshal(raw, &dash)
+	text := fmt.Sprintf("📊 <b>Общая успеваемость Learning Hub</b>\n\n"+
+		"• Открытых задач: <b>%d</b> | Завершено: <b>%d</b>\n"+
+		"• Заявок ChatGPT: <b>%d</b> | Оригиналов отчётов: <b>%d</b>\n"+
+		"• Зеркало (%s): SHA <code>%s</code>\n• Последний синк: %s",
+		dash.Stats.Open, dash.Stats.Completed,
+		len(dash.Cloud.Requests), len(dash.Cloud.Reports),
+		html.EscapeString(dash.Sync.Mode), html.EscapeString(dash.Sync.Head), html.EscapeString(dash.Sync.LastSuccess))
+	if dash.Sync.Error != "" {
+		text += "\n⚠️ Ошибка синка: " + html.EscapeString(dash.Sync.Error)
+	}
+	b.sendText(chatID, text)
+}
+
+func (b *Bot) showAdminProposals(chatID int64) {
+	if b.hubAdmin == nil || !b.hubAdmin.Enabled() {
+		b.sendText(chatID, "⚠️ HUB_BOOTSTRAP_TOKEN не настроен.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	raw, err := b.hubAdmin.Dashboard(ctx)
+	if err != nil {
+		b.sendText(chatID, fmt.Sprintf("⚠️ %s", html.EscapeString(err.Error())))
+		return
+	}
+	var dash struct {
+		Proposals []struct {
+			Title  string `json:"title"`
+			Status string `json:"status"`
+		} `json:"proposals"`
+	}
+	_ = json.Unmarshal(raw, &dash)
+	if len(dash.Proposals) == 0 {
+		b.sendText(chatID, "🤝 Ожидающих предложений по планам нет.")
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString("🤝 <b>Планы и согласования:</b>\n\n")
+	for _, p := range dash.Proposals {
+		sb.WriteString(fmt.Sprintf("• %s — <i>%s</i>\n", html.EscapeString(p.Title), html.EscapeString(p.Status)))
+	}
+	b.sendText(chatID, sb.String())
+}
+
+func (b *Bot) showAdminCloudQueue(chatID int64) {
+	if b.hubAdmin == nil || !b.hubAdmin.Enabled() {
+		b.sendText(chatID, "⚠️ HUB_BOOTSTRAP_TOKEN не настроен.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	raw, err := b.hubAdmin.CloudQueue(ctx)
+	if err != nil {
+		b.sendText(chatID, fmt.Sprintf("⚠️ %s", html.EscapeString(err.Error())))
+		return
+	}
+	var q struct {
+		Requests []struct {
+			ID       string `json:"id"`
+			Type     string `json:"type"`
+			Actor    string `json:"actor"`
+			Goal     string `json:"goal"`
+			Priority string `json:"priority"`
+		} `json:"requests"`
+	}
+	_ = json.Unmarshal(raw, &q)
+	if len(q.Requests) == 0 {
+		b.sendText(chatID, "☁️ Очередь ChatGPT пуста (0 заявок в статусе queued).")
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("☁️ <b>Очередь ChatGPT (%d):</b>\n\n", len(q.Requests)))
+	for i, r := range q.Requests {
+		if i >= 8 {
+			break
+		}
+		sb.WriteString(fmt.Sprintf("• <code>%s</code> [%s/%s] (%s)\n  %s\n", r.ID[:12], html.EscapeString(r.Type), html.EscapeString(r.Priority), html.EscapeString(r.Actor), html.EscapeString(truncateRunes(r.Goal, 90))))
+	}
+	b.sendText(chatID, sb.String())
+}
+
+func (b *Bot) runAdminHubSync(chatID int64) {
+	if b.hubAdmin == nil || !b.hubAdmin.Enabled() {
+		b.sendText(chatID, "⚠️ HUB_BOOTSTRAP_TOKEN не настроен.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	raw, err := b.hubAdmin.Sync(ctx)
+	if err != nil {
+		b.sendText(chatID, fmt.Sprintf("⚠️ Ошибка синхронизации: %s", html.EscapeString(err.Error())))
+		return
+	}
+	var st struct {
+		Head   string `json:"head"`
+		Search struct {
+			Mirror struct {
+				SHA     string `json:"sha"`
+				Changed int    `json:"changed"`
+			} `json:"mirror"`
+		} `json:"search"`
+	}
+	_ = json.Unmarshal(raw, &st)
+	b.sendText(chatID, fmt.Sprintf("🔄 <b>Синхронизация выполнена!</b>\n• GitHub HEAD: <code>%s</code>\n• Зеркало FTS5: SHA <code>%s</code> (изменено файлов: %d)",
+		html.EscapeString(st.Head), html.EscapeString(st.Search.Mirror.SHA), st.Search.Mirror.Changed))
+}
+
+func (b *Bot) confirmIncomingReportAdmin(chatID int64, reqID, commitSha string) {
+	if b.hubAdmin == nil || !b.hubAdmin.Enabled() {
+		b.sendText(chatID, "⚠️ HUB_BOOTSTRAP_TOKEN не настроен.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	raw, err := b.hubAdmin.Command(ctx, "report_confirm", map[string]any{
+		"request_id": reqID,
+		"commit":     commitSha,
+		"confirmed":  true,
+	})
+	if err != nil {
+		b.sendText(chatID, fmt.Sprintf("⚠️ Подтверждение импорта отклонено Hub: %s", html.EscapeString(err.Error())))
+		return
+	}
+	var out struct {
+		Target string `json:"target"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	b.sendText(chatID, fmt.Sprintf("✅ <b>Доверенный импорт подтверждён!</b>\n• Заявка: <code>%s</code>\n• Commit SHA: <code>%s</code>\n• Оригинал SHA-256: <code>%s</code>",
+		html.EscapeString(reqID), html.EscapeString(commitSha), html.EscapeString(out.Target)))
+}
+
+// startLearningWorkers handles opt-in morning plans, evening check-ins, and incoming GitHub report notifications.
+func (b *Bot) startLearningWorkers(ctx context.Context) {
+	mskLoc := time.FixedZone("MSK", 3*3600)
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+
+	var lastReportCheck time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if b.hubCli == nil || !b.hubCli.Enabled() {
+				continue
+			}
+			nowMSK := time.Now().In(mskLoc)
+			day := nowMSK.Format("2006-01-02")
+
+			if b.learnPrefs != nil {
+				for _, u := range b.auth.ListUsers() {
+					if u.GitHubLogin == "" {
+						continue
+					}
+					pref := b.learnPrefs.Get(u.ID)
+					if pref.MorningPlan && nowMSK.Hour() == 9 && pref.LastMorningDay != day {
+						b.learnPrefs.MarkSent(u.ID, "morning", day)
+						b.showLearnerToday(u.ID, u.GitHubLogin, 0)
+					}
+					if pref.EveningCheckin && nowMSK.Hour() == 21 && pref.LastEveningDay != day {
+						b.learnPrefs.MarkSent(u.ID, "evening", day)
+						b.sendText(u.ID, "🌙 <b>Вечерний check-in:</b>\nКак прошёл учебный день? Напишите пару слов Hydrogen — подведём итог и скорректируем завтрашний план.")
+					}
+				}
+			}
+
+			if b.hubAdmin != nil && b.hubAdmin.Enabled() && b.cfg.GitHubStudyToken != "" && time.Since(lastReportCheck) >= 5*time.Minute {
+				lastReportCheck = time.Now()
+				b.checkIncomingReportsForAdmin(ctx)
+			}
+		}
+	}
+}
+
+func (b *Bot) checkIncomingReportsForAdmin(ctx context.Context) {
+	qRaw, err := b.hubAdmin.CloudQueue(ctx)
+	if err != nil {
+		return
+	}
+	var q struct {
+		Requests []struct {
+			ID    string `json:"id"`
+			Actor string `json:"actor"`
+			Goal  string `json:"goal"`
+		} `json:"requests"`
+	}
+	if err := json.Unmarshal(qRaw, &q); err != nil || len(q.Requests) == 0 {
+		return
+	}
+
+	reqClient := &http.Client{Timeout: 10 * time.Second}
+	for _, r := range q.Requests {
+		if b.deliveries != nil && b.deliveries.HasDelivered(r.ID, b.cfg.TelegramAdminID, "incoming_report_notice") {
+			continue
+		}
+		path := fmt.Sprintf("reports/incoming/%s.json", r.ID)
+		apiURL := fmt.Sprintf("https://api.github.com/repos/%s/commits?path=%s&per_page=1", b.cfg.GitHubStudyRepo, path)
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+		if err != nil {
+			continue
+		}
+		httpReq.Header.Set("Authorization", "Bearer "+b.cfg.GitHubStudyToken)
+		httpReq.Header.Set("Accept", "application/vnd.github+json")
+		resp, err := reqClient.Do(httpReq)
+		if err != nil {
+			continue
+		}
+		var commits []struct {
+			SHA     string `json:"sha"`
+			HTMLURL string `json:"html_url"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&commits)
+		resp.Body.Close()
+		if len(commits) == 0 || len(commits[0].SHA) < 40 {
+			continue
+		}
+		commitSHA := commits[0].SHA
+
+		// Fetch raw incoming report from that exact commit SHA
+		rawURL := fmt.Sprintf("https://api.github.com/repos/%s/contents/%s?ref=%s", b.cfg.GitHubStudyRepo, path, commitSHA)
+		rawReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		rawReq.Header.Set("Authorization", "Bearer "+b.cfg.GitHubStudyToken)
+		rawReq.Header.Set("Accept", "application/vnd.github.raw+json")
+		rawResp, err := reqClient.Do(rawReq)
+		if err != nil || rawResp.StatusCode != http.StatusOK {
+			if rawResp != nil {
+				rawResp.Body.Close()
+			}
+			continue
+		}
+		var bodyBuf [4096]byte
+		n, _ := rawResp.Body.Read(bodyBuf[:])
+		rawResp.Body.Close()
+
+		if b.deliveries != nil {
+			b.deliveries.MarkDelivered(r.ID, b.cfg.TelegramAdminID, "incoming_report_notice")
+		}
+
+		// Note callback_data limit is 64 bytes; store mapping if >64 or truncate carefully
+		// Use short 12-char commit prefix? No, report_confirm needs full 40-char SHA! Store in pendingAdminReport map.
+		key := r.ID[:12]
+		b.learnStateMu.Lock()
+		if b.adminReportRefs == nil {
+			b.adminReportRefs = make(map[string][2]string)
+		}
+		b.adminReportRefs[key] = [2]string{r.ID, commitSHA}
+		b.learnStateMu.Unlock()
+
+		msgText := fmt.Sprintf("📥 <b>Новый отчёт ChatGPT на подтверждение</b>\n\n"+
+			"• <b>Заявка:</b> <code>%s</code> (%s)\n"+
+			"• <b>Цель:</b> %s\n"+
+			"• <b>Commit SHA:</b> <code>%s</code>\n"+
+			"• <b>GitHub:</b> %s\n\n"+
+			"<b>Содержимое:</b>\n<pre>%s</pre>",
+			html.EscapeString(r.ID), html.EscapeString(r.Actor),
+			html.EscapeString(truncateRunes(r.Goal, 120)),
+			html.EscapeString(commitSHA),
+			html.EscapeString(commits[0].HTMLURL),
+			html.EscapeString(truncateRunes(string(bodyBuf[:n]), 900)))
+
+		markup := tgbotapi.NewInlineKeyboardMarkup(
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("✅ Подтвердить импорт", "adm_rep_ref_ok:"+key),
+				tgbotapi.NewInlineKeyboardButtonData("❌ Отклонить", "adm_rep_no:"+key),
+			),
+		)
+		m := tgbotapi.NewMessage(b.cfg.TelegramAdminID, msgText)
+		m.ParseMode = "HTML"
+		m.ReplyMarkup = markup
+		_, _ = b.api.Send(m)
+	}
+}

@@ -17,15 +17,17 @@ type Role string
 const (
 	RoleAdmin     Role = "admin"
 	RoleUser      Role = "user"
+	RoleLearner   Role = "learner"
 	RoleJobseeker Role = "jobseeker"
 )
 
 // User represents an authorized user in the system.
 type User struct {
-	ID        int64     `json:"id"`
-	Username  string    `json:"username,omitempty"`
-	Role      Role      `json:"role"`
-	CreatedAt time.Time `json:"created_at"`
+	ID          int64     `json:"id"`
+	Username    string    `json:"username,omitempty"`
+	GitHubLogin string    `json:"github_login,omitempty"`
+	Role        Role      `json:"role"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // InviteCode represents a temporary access token for registration.
@@ -71,12 +73,20 @@ func NewStore(filePath string, defaultAdminID int64) (*Store, error) {
 		s.Invites = make(map[string]*InviteCode)
 	}
 
-	// Guarantee default admin is always present and active
+	// Guarantee default admin is always present and active without wiping username or GitHub binding.
 	if defaultAdminID > 0 {
-		s.Users[defaultAdminID] = &User{
-			ID:        defaultAdminID,
-			Role:      RoleAdmin,
-			CreatedAt: time.Now(),
+		if existing, ok := s.Users[defaultAdminID]; ok && existing != nil {
+			existing.ID = defaultAdminID
+			existing.Role = RoleAdmin
+			if existing.CreatedAt.IsZero() {
+				existing.CreatedAt = time.Now()
+			}
+		} else {
+			s.Users[defaultAdminID] = &User{
+				ID:        defaultAdminID,
+				Role:      RoleAdmin,
+				CreatedAt: time.Now(),
+			}
 		}
 	}
 
@@ -117,7 +127,53 @@ func (s *Store) IsJobseeker(userID int64) bool {
 	return exists && u.Role == RoleJobseeker
 }
 
-// AddUser adds or updates a user in the whitelist.
+// IsLearner checks if the user has restricted learning-hub-only role.
+func (s *Store) IsLearner(userID int64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	u, exists := s.Users[userID]
+	return exists && u.Role == RoleLearner
+}
+
+// GetGitHubLogin returns the verified GitHub login bound to this Telegram user ID.
+func (s *Store) GetGitHubLogin(userID int64) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	u, exists := s.Users[userID]
+	if !exists || u == nil {
+		return ""
+	}
+	return u.GitHubLogin
+}
+
+// BindGitHubLogin binds a verified GitHub login (and optionally updates role) for a Telegram user ID.
+func (s *Store) BindGitHubLogin(id int64, githubLogin string, role Role) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing := s.Users[id]
+	if existing == nil {
+		if role == "" {
+			role = RoleLearner
+		}
+		s.Users[id] = &User{
+			ID:          id,
+			GitHubLogin: githubLogin,
+			Role:        role,
+			CreatedAt:   time.Now(),
+		}
+	} else {
+		existing.GitHubLogin = githubLogin
+		if role != "" && id != s.adminID {
+			existing.Role = role
+		}
+	}
+	return s.save()
+}
+
+// AddUser adds or updates a user in the whitelist while preserving existing bindings if omitted.
 func (s *Store) AddUser(id int64, username string, role Role) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -126,11 +182,24 @@ func (s *Store) AddUser(id int64, username string, role Role) error {
 		role = RoleUser
 	}
 
+	var ghLogin string
+	createdAt := time.Now()
+	if prev, ok := s.Users[id]; ok && prev != nil {
+		ghLogin = prev.GitHubLogin
+		if username == "" {
+			username = prev.Username
+		}
+		if !prev.CreatedAt.IsZero() {
+			createdAt = prev.CreatedAt
+		}
+	}
+
 	s.Users[id] = &User{
-		ID:        id,
-		Username:  username,
-		Role:      role,
-		CreatedAt: time.Now(),
+		ID:          id,
+		Username:    username,
+		GitHubLogin: ghLogin,
+		Role:        role,
+		CreatedAt:   createdAt,
 	}
 
 	return s.save()

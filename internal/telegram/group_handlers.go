@@ -39,13 +39,15 @@ func (b *Bot) sendUserAccessRequestToAdmin(userID int64, username, fullName, sou
 	text += "\n⚠️ <b>Права по умолчанию НЕ выданы.</b> Выберите роль для пользователя:"
 
 	btnUser := tgbotapi.NewInlineKeyboardButtonData("👤 Обычный (AI-диалог)", fmt.Sprintf("adm_role_%d_user", userID))
+	btnLearner := tgbotapi.NewInlineKeyboardButtonData("🎓 Ученик (Learning Hub)", fmt.Sprintf("adm_role_%d_learner", userID))
 	btnJob := tgbotapi.NewInlineKeyboardButtonData("💼 Соискатель (Job Radar)", fmt.Sprintf("adm_role_%d_jobseeker", userID))
 	btnAdmin := tgbotapi.NewInlineKeyboardButtonData("👑 Администратор", fmt.Sprintf("adm_role_%d_admin", userID))
 	btnBlock := tgbotapi.NewInlineKeyboardButtonData("🚫 Заблокировать", fmt.Sprintf("adm_role_%d_block", userID))
 
 	markup := tgbotapi.NewInlineKeyboardMarkup(
-		[]tgbotapi.InlineKeyboardButton{btnUser, btnJob},
-		[]tgbotapi.InlineKeyboardButton{btnAdmin, btnBlock},
+		[]tgbotapi.InlineKeyboardButton{btnUser, btnLearner},
+		[]tgbotapi.InlineKeyboardButton{btnJob, btnAdmin},
+		[]tgbotapi.InlineKeyboardButton{btnBlock},
 	)
 
 	msg := tgbotapi.NewMessage(b.cfg.TelegramAdminID, text)
@@ -166,6 +168,8 @@ func (b *Bot) showUserSetupCard(chatID int64, targetUserID int64) {
 	roleName := "👤 user (обычный)"
 	if u.Role == auth.RoleAdmin {
 		roleName = "👑 admin (администратор)"
+	} else if u.Role == auth.RoleLearner {
+		roleName = "🎓 learner (ученик Learning Hub)"
 	} else if u.Role == auth.RoleJobseeker {
 		roleName = "💼 jobseeker (соискатель)"
 	}
@@ -187,13 +191,15 @@ func (b *Bot) showUserSetupCard(chatID int64, targetUserID int64) {
 	)
 
 	btnUser := tgbotapi.NewInlineKeyboardButtonData("👤 Обычный (AI-диалог)", fmt.Sprintf("adm_role_%d_user", u.ID))
+	btnLearner := tgbotapi.NewInlineKeyboardButtonData("🎓 Ученик (Learning Hub)", fmt.Sprintf("adm_role_%d_learner", u.ID))
 	btnJob := tgbotapi.NewInlineKeyboardButtonData("💼 Соискатель (Job Radar)", fmt.Sprintf("adm_role_%d_jobseeker", u.ID))
 	btnAdmin := tgbotapi.NewInlineKeyboardButtonData("👑 Администратор", fmt.Sprintf("adm_role_%d_admin", u.ID))
 	btnRemove := tgbotapi.NewInlineKeyboardButtonData("❌ Удалить доступ", fmt.Sprintf("adm_role_%d_block", u.ID))
 
 	markup := tgbotapi.NewInlineKeyboardMarkup(
-		[]tgbotapi.InlineKeyboardButton{btnUser, btnJob},
-		[]tgbotapi.InlineKeyboardButton{btnAdmin, btnRemove},
+		[]tgbotapi.InlineKeyboardButton{btnUser, btnLearner},
+		[]tgbotapi.InlineKeyboardButton{btnJob, btnAdmin},
+		[]tgbotapi.InlineKeyboardButton{btnRemove},
 	)
 
 	msg := tgbotapi.NewMessage(chatID, text)
@@ -281,6 +287,9 @@ func (b *Bot) handleGroupAndUserCallbacks(cb *tgbotapi.CallbackQuery) bool {
 				if role == auth.RoleJobseeker {
 					roleBadge = "💼 Соискатель (Job Radar)"
 					welcomeMsg = "🎉 <b>Доступ предоставлен!</b>\nВам открыт доступ к модулю Job Radar."
+				} else if role == auth.RoleLearner {
+					roleBadge = "🎓 Ученик (Learning Hub)"
+					welcomeMsg = "🎓 <b>Доступ предоставлен!</b>\nВам открыт учебный режим DS Learning Hub с помощником Hydrogen."
 				} else if role == auth.RoleAdmin {
 					roleBadge = "👑 Администратор"
 					welcomeMsg = "👑 <b>Вам предоставлен полный административный доступ к серверу.</b>"

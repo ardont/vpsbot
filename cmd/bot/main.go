@@ -13,6 +13,7 @@ import (
 	"vpsbot/internal/auth"
 	"vpsbot/internal/cgroups"
 	"vpsbot/internal/config"
+	"vpsbot/internal/learninghub"
 	"vpsbot/internal/projects"
 	"vpsbot/internal/server"
 	"vpsbot/internal/sysinfo"
@@ -20,6 +21,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--learning-mcp" {
+		if err := learninghub.RunLearningMCPStdio(os.Stdin, os.Stdout); err != nil {
+			log.Fatalf("[learning-mcp] %v", err)
+		}
+		return
+	}
+
 	log.Println("==================================================")
 	log.Println("           SuperBot (VPS Hybrid Daemon)           ")
 	log.Println("==================================================")

@@ -25,24 +25,36 @@ import (
 	"vpsbot/internal/cgroups"
 	"vpsbot/internal/config"
 	"vpsbot/internal/formatter"
+	"vpsbot/internal/learninghub"
 	"vpsbot/internal/projects"
 	"vpsbot/internal/sysinfo"
 )
 
 // Bot manages Telegram updates, user authorization, inline menus, and AI bridge.
 type Bot struct {
-	api          *tgbotapi.BotAPI
-	cfg          *config.Config
-	auth         *auth.Store
-	groups       *auth.GroupStore
-	sys          *sysinfo.SysInfo
-	cg           *cgroups.Manager
-	aiCli        *antigravity.Client
-	projMgr      *projects.Manager
-	sessions     map[int64]string
-	sessionsFile string
-	sessMu       sync.RWMutex
-	lastKbSent   sync.Map // map[int64]time.Time — throttle persistent keyboard resend
+	api             *tgbotapi.BotAPI
+	cfg             *config.Config
+	auth            *auth.Store
+	groups          *auth.GroupStore
+	sys             *sysinfo.SysInfo
+	cg              *cgroups.Manager
+	aiCli           *antigravity.Client
+	projMgr         *projects.Manager
+	hubCli          *learninghub.Client
+	hubAdmin        *learninghub.AdminClient
+	hydrogen        *learninghub.Hydrogen
+	deliveries      *learninghub.DeliveryJournal
+	learnPrefs      *learninghub.PrefsStore
+	learnStateMu    sync.Mutex
+	learnInputs     map[int64]*learnerPromptState
+	learnPending    map[int64]map[string]string
+	adminReportRefs map[string][2]string
+	adminModeMu     sync.RWMutex
+	adminMode       map[int64]string
+	sessions        map[int64]string
+	sessionsFile    string
+	sessMu          sync.RWMutex
+	lastKbSent      sync.Map // map[int64]time.Time — throttle persistent keyboard resend
 }
 
 // New creates a new Telegram bot router.
@@ -59,6 +71,22 @@ func New(
 	if groupStore == nil {
 		groupStore, _ = auth.NewGroupStore("/opt/superbot/groups.json", cfg.TelegramAdminID)
 	}
+	hubCli := learninghub.NewClient(cfg.HubBaseURL, cfg.HubOperatorToken)
+	hubAdmin := learninghub.NewAdminClient(cfg.HubBaseURL, cfg.HubBootstrapToken)
+	hydro := learninghub.NewHydrogen(learninghub.HydrogenConfig{
+		AgyBin:            cfg.HydrogenAgyBin,
+		SandboxHome:       cfg.HydrogenSandboxHome,
+		RunAsUser:         cfg.HydrogenRunAsUser,
+		DefaultModel:      cfg.HydrogenModel,
+		SettingsFile:      cfg.HydrogenSettingsFile,
+		SessionsDir:       cfg.HydrogenSessionsDir,
+		MCPBin:            cfg.HydrogenMCPBin,
+		HubBaseURL:        cfg.HubBaseURL,
+		HubOperatorToken:  cfg.HubOperatorToken,
+		TrustedPromptsDir: cfg.HydrogenTrustedPromptsDir,
+	}, hubCli)
+	deliveries := learninghub.NewDeliveryJournal(cfg.HydrogenDeliveryFile)
+	learnPrefs := learninghub.NewPrefsStore(cfg.LearningPrefsFile)
 	b := &Bot{
 		api:          api,
 		cfg:          cfg,
@@ -68,6 +96,12 @@ func New(
 		cg:           cg,
 		aiCli:        aiCli,
 		projMgr:      projMgr,
+		hubCli:       hubCli,
+		hubAdmin:     hubAdmin,
+		hydrogen:     hydro,
+		deliveries:   deliveries,
+		learnPrefs:   learnPrefs,
+		adminMode:    make(map[int64]string),
 		sessions:     make(map[int64]string),
 		sessionsFile: "/opt/superbot/sessions.json",
 	}
@@ -131,6 +165,7 @@ func (b *Bot) StartPolling(ctx context.Context) error {
 
 	// Start background reminder worker for group and personal schedules
 	go b.startReminderWorker(ctx)
+	go b.startLearningWorkers(ctx)
 
 	offset := 0
 	for {
@@ -272,6 +307,12 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		return
 	}
 
+	// 3b. Intercept Learner (Strict DS Learning Hub + Hydrogen only, no Antigravity/server/VPN/keys)
+	if b.auth.IsLearner(userID) {
+		b.handleLearnerMessage(msg)
+		return
+	}
+
 	// 1. Handle incoming Photos
 	if msg.Photo != nil && len(msg.Photo) > 0 {
 		b.handleIncomingPhoto(msg)
@@ -338,6 +379,45 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 	case "⚙️ Меню", "⚙️ Все функции":
 		b.sendMainMenu(msg.Chat.ID, "⚙️ <b>Главное меню SuperBot:</b>\nВыберите действие или категорию:")
 		return
+	case "🎓 Моё обучение":
+		if b.auth.IsAdmin(userID) {
+			b.setAdminMode(userID, "learning")
+			b.sendLearnerKeyboard(msg.Chat.ID, true, "🎓 <b>Режим переключён: Antigravity Learning (Hydrogen)</b>\n\nВсе учебные сообщения теперь идут в <b>Hydrogen (Gemini 4)</b>. Для возврата нажмите «🛠 Antigravity».")
+			return
+		}
+	case "🛠 Antigravity":
+		if b.auth.IsAdmin(userID) {
+			b.setAdminMode(userID, "engineer")
+			b.sendPersistentKeyboard(msg.Chat.ID, "🛠 <b>Режим переключён: Antigravity Engineer</b>\n\nДоступен полный инженерный агент и управление VPS.")
+			return
+		}
+	case "👥 Управление обучением":
+		if b.auth.IsAdmin(userID) {
+			b.showAdminLearningManagement(msg.Chat.ID, 0)
+			return
+		}
+	case "🤖 AI Control Center":
+		if b.auth.IsAdmin(userID) {
+			b.showAIControlCenter(msg.Chat.ID, 0)
+			return
+		}
+	case "🌐 Дашборд":
+		ghLogin := b.auth.GetGitHubLogin(userID)
+		if ghLogin != "" {
+			b.sendHubDashboardLink(msg.Chat.ID, ghLogin)
+			return
+		}
+	case "🖥 Сервер":
+		if b.auth.IsAdmin(userID) {
+			b.showAllFunctionsMenu(msg.Chat.ID, 0)
+			return
+		}
+	}
+
+	// If Admin is currently in explicit Learning mode, route learning buttons & free text to Hydrogen (never Engineer!)
+	if b.auth.IsAdmin(userID) && b.isAdminLearningMode(userID) && !strings.HasPrefix(text, "/") {
+		b.handleLearningSessionMessage(msg, true)
+		return
 	}
 
 	// 4. Handle Slash Commands
@@ -359,6 +439,58 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 
 		case "/radar", "/jobradar":
 			b.showJobRadarMenu(msg.Chat.ID, 0)
+
+		case "/dashboard", "/hub":
+			ghLogin := b.auth.GetGitHubLogin(userID)
+			if ghLogin == "" {
+				b.sendText(msg.Chat.ID, "🔒 Ваш аккаунт не привязан к GitHub-логину Learning Hub.")
+				return
+			}
+			b.sendHubDashboardLink(msg.Chat.ID, ghLogin)
+			return
+
+		case "/learn":
+			ghLogin := b.auth.GetGitHubLogin(userID)
+			if ghLogin == "" {
+				b.sendText(msg.Chat.ID, "🔒 Ваш аккаунт не привязан к GitHub-логину Learning Hub.")
+				return
+			}
+			if len(args) == 0 {
+				b.setAdminMode(userID, "learning")
+				b.sendLearnerKeyboard(msg.Chat.ID, true, "🎓 <b>Режим переключён: Antigravity Learning (Hydrogen)</b>")
+				return
+			}
+			b.handleLearnerHydrogen(msg.Chat.ID, userID, ghLogin, strings.Join(args, " "), msg.MessageID)
+			return
+
+		case "/hub_assign":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
+			if len(args) < 3 || b.hubAdmin == nil || !b.hubAdmin.Enabled() {
+				b.sendText(msg.Chat.ID, "Использование: <code>/hub_assign &lt;Issue&gt; &lt;github_login&gt; &lt;Название&gt;</code>")
+				return
+			}
+			issueNum, err := strconv.Atoi(strings.TrimPrefix(args[0], "#"))
+			if err != nil || issueNum <= 0 {
+				b.sendText(msg.Chat.ID, "❌ Некорректный номер Issue.")
+				return
+			}
+			assignee := strings.ToLower(args[1])
+			title := strings.Join(args[2:], " ")
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_, err = b.hubAdmin.Command(ctx, "assignment", map[string]any{
+				"issue":    issueNum,
+				"assignee": assignee,
+				"title":    title,
+			})
+			cancel()
+			if err != nil {
+				b.sendText(msg.Chat.ID, fmt.Sprintf("⚠️ Не удалось назначить задание: %s", html.EscapeString(err.Error())))
+				return
+			}
+			b.sendText(msg.Chat.ID, fmt.Sprintf("✅ Задание #%d назначено участнику <code>%s</code>.", issueNum, html.EscapeString(assignee)))
+			return
 
 		case "/setkey":
 			if len(args) < 2 {
@@ -1089,6 +1221,11 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 		return
 	}
 
+	// Process Admin Learning & AI Control Center Callbacks (Admin only)
+	if b.handleAdminLearningCallback(cb, answerCb) {
+		return
+	}
+
 	if !b.auth.IsAuthorized(userID) {
 		b.sendText(chatID, "🔒 Доступ запрещен.")
 		return
@@ -1100,6 +1237,18 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 			answerCb("🔒 Доступ ограничен: только Job-Radar.", true)
 			return
 		}
+	}
+
+	// Strictly limit Learner callbacks to learn_* only
+	if b.auth.IsLearner(userID) {
+		b.handleLearnerCallback(cb, answerCb)
+		return
+	}
+
+	// Allow Admin in Learning UI to use learn_* callbacks
+	if b.auth.IsAdmin(userID) && strings.HasPrefix(data, "learn_") {
+		b.handleLearnerCallback(cb, answerCb)
+		return
 	}
 
 	// Job-Radar Filter callbacks
@@ -1598,6 +1747,15 @@ func (b *Bot) getMainMenuMarkup() tgbotapi.InlineKeyboardMarkup {
 func (b *Bot) getPersistentKeyboard(chatID int64) tgbotapi.ReplyKeyboardMarkup {
 	if b.auth.IsJobseeker(chatID) {
 		return b.getJobseekerKeyboard()
+	}
+	if b.auth.IsLearner(chatID) {
+		return b.getLearnerKeyboard(false)
+	}
+	if b.auth.IsAdmin(chatID) {
+		if b.isAdminLearningMode(chatID) {
+			return b.getLearnerKeyboard(true)
+		}
+		return b.getAdminPersistentKeyboard()
 	}
 	return b.getDefaultPersistentKeyboard()
 }
