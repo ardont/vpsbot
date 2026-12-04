@@ -1198,7 +1198,7 @@ func (b *Bot) handleLearnerContinue(chatID, userID int64, ghLogin string) {
 }
 
 func (b *Bot) startLearnerOnboarding(chatID, userID int64, ghLogin string) {
-	b.handleLearnerHydrogen(chatID, userID, ghLogin, "Начни со мной индивидуальный onboarding по curriculum/preparation/onboarding-diagnostics.md: узнай цели, интересы, прошлый опыт/ссылки, доступные часы и какие главы хендбуков я уже прошёл(а), чтобы не начинать с нуля.", 0)
+	b.handleLearnerHydrogen(chatID, userID, ghLogin, "Проведи индивидуальный onboarding. Сначала вызови hub_get_context и предложи продолжить с уже заполненными данными. Уточняй по одному шагу: цель и срок, интересы и специализация, доступные часы, расписание и часовой пояс, самооценка, ранее пройденные материалы. Покажи итог и после моего явного подтверждения вызови hub_save_onboarding. Самооценка не меняет подтверждённые уровни L0–L5.", 0)
 }
 
 func (b *Bot) handleLearnerAttachment(msg *IncomingMessage, ghLogin string) {
@@ -1470,6 +1470,10 @@ func (b *Bot) cancelServerAction(chatID, userID int64, nonce string) {
 }
 
 func (b *Bot) sendHubDashboardLink(chatID int64, ghLogin string) {
+	b.sendHubDashboardEntry(chatID, ghLogin, false)
+}
+
+func (b *Bot) sendHubDashboardEntry(chatID int64, ghLogin string, assign bool) {
 	if b.hubCli == nil || !b.hubCli.Enabled() {
 		b.sendText(chatID, "⏳ Learning Hub пока не подключён.")
 		return
@@ -1489,9 +1493,14 @@ func (b *Bot) sendHubDashboardLink(chatID int64, ghLogin string) {
 		b.sendText(chatID, fmt.Sprintf("🔗 Одноразовая ссылка подготовлена для <b>%s</b>, но публичный HTTPS origin ещё не настроен.\nПуть: <code>%s</code>", html.EscapeString(ghLogin), html.EscapeString(link.Path)))
 		return
 	}
+	label := "🔐 Войти в дашборд (" + ghLogin + ")"
+	if assign {
+		targetURL += "#assign"
+		label = "📌 Назначить из учебного плана"
+	}
 	markup := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonURL("🔐 Войти в дашборд ("+ghLogin+")", targetURL),
+			tgbotapi.NewInlineKeyboardButtonURL(label, targetURL),
 		),
 	)
 	msg := tgbotapi.NewMessage(chatID, "🌐 <b>Одноразовый вход в DS Learning Hub</b>\n\nНажмите кнопку ниже — вход произойдёт автоматически без пароля (ссылка действует 15 минут, 1 раз).")

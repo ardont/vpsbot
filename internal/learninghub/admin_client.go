@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,11 +43,18 @@ type AdminClient struct {
 }
 
 func NewAdminClient(baseURL, bootstrapToken string) *AdminClient {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	endpoint, err := url.Parse(baseURL)
+	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil ||
+		endpoint.Path != "" || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+		baseURL = ""
+	}
 	jar, _ := cookiejar.New(nil)
 	return &AdminClient{
-		baseURL:        strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		baseURL:        baseURL,
 		bootstrapToken: strings.TrimSpace(bootstrapToken),
-		http:           &http.Client{Timeout: 20 * time.Second, Jar: jar},
+		http: &http.Client{Timeout: 20 * time.Second, Jar: jar,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 }
 
@@ -79,7 +87,7 @@ func (a *AdminClient) ensureLogin(ctx context.Context) error {
 
 func (a *AdminClient) Call(ctx context.Context, method, path string, payload any) (json.RawMessage, error) {
 	if !a.Enabled() {
-		return nil, errors.New("HUB_BOOTSTRAP_TOKEN не настроен")
+		return nil, errors.New("Для администрирования нужны HTTPS-адрес HUB_ORIGIN и HUB_BOOTSTRAP_TOKEN")
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -90,7 +98,10 @@ func (a *AdminClient) Call(ctx context.Context, method, path string, payload any
 		}
 		var reader io.Reader
 		if payload != nil {
-			b, _ := json.Marshal(payload)
+			b, err := json.Marshal(payload)
+			if err != nil {
+				return nil, err
+			}
 			reader = bytes.NewReader(b)
 		}
 		req, err := http.NewRequestWithContext(ctx, method, a.baseURL+path, reader)
@@ -104,8 +115,11 @@ func (a *AdminClient) Call(ctx context.Context, method, path string, payload any
 		if err != nil {
 			return nil, err
 		}
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 		resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
 
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
 			a.loggedIn = false

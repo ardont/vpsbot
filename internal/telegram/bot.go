@@ -32,30 +32,30 @@ import (
 
 // Bot manages Telegram updates, user authorization, inline menus, and AI bridge.
 type Bot struct {
-	api             *tgbotapi.BotAPI
-	cfg             *config.Config
-	auth            *auth.Store
-	groups          *auth.GroupStore
-	sys             *sysinfo.SysInfo
-	cg              *cgroups.Manager
-	aiCli           *antigravity.Client
-	projMgr         *projects.Manager
-	hubCli          *learninghub.Client
-	hubAdmin        *learninghub.AdminClient
-	hydrogen        *learninghub.Hydrogen
-	deliveries      *learninghub.DeliveryJournal
-	learnPrefs      *learninghub.PrefsStore
+	api                 *tgbotapi.BotAPI
+	cfg                 *config.Config
+	auth                *auth.Store
+	groups              *auth.GroupStore
+	sys                 *sysinfo.SysInfo
+	cg                  *cgroups.Manager
+	aiCli               *antigravity.Client
+	projMgr             *projects.Manager
+	hubCli              *learninghub.Client
+	hubAdmin            *learninghub.AdminClient
+	hydrogen            *learninghub.Hydrogen
+	deliveries          *learninghub.DeliveryJournal
+	learnPrefs          *learninghub.PrefsStore
 	learnStateMu        sync.Mutex
 	learnInputs         map[int64]*learnerPromptState
 	learnPending        map[int64]map[string]string
 	learnPendingActions map[string]*pendingHubAction
-	adminReportRefs map[string][2]string
-	adminModeMu     sync.RWMutex
-	adminMode       map[int64]string
-	sessions        map[int64]string
-	sessionsFile    string
-	sessMu          sync.RWMutex
-	lastKbSent      sync.Map // map[int64]time.Time — throttle persistent keyboard resend
+	adminReportRefs     map[string][2]string
+	adminModeMu         sync.RWMutex
+	adminMode           map[int64]string
+	sessions            map[int64]string
+	sessionsFile        string
+	sessMu              sync.RWMutex
+	lastKbSent          sync.Map // map[int64]time.Time — throttle persistent keyboard resend
 }
 
 // New creates a new Telegram bot router.
@@ -73,7 +73,7 @@ func New(
 		groupStore, _ = auth.NewGroupStore("/opt/superbot/groups.json", cfg.TelegramAdminID)
 	}
 	hubCli := learninghub.NewClient(cfg.HubBaseURL, cfg.HubOperatorToken)
-	hubAdmin := learninghub.NewAdminClient(cfg.HubBaseURL, cfg.HubBootstrapToken)
+	hubAdmin := learninghub.NewAdminClient(cfg.HubPublicOrigin, cfg.HubBootstrapToken)
 	hydro := learninghub.NewHydrogen(learninghub.HydrogenConfig{
 		AgyBin:            cfg.HydrogenAgyBin,
 		SandboxHome:       cfg.HydrogenSandboxHome,

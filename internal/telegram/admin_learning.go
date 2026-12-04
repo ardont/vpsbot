@@ -98,7 +98,16 @@ func (b *Bot) handleAdminLearningCallback(cb *tgbotapi.CallbackQuery, answerCb f
 	case data == "adm_learn_progress":
 		b.showAdminTeamProgress(chatID)
 	case data == "adm_learn_assign":
-		b.sendText(chatID, "📌 <b>Назначение задания:</b>\nОтправьте команду:\n<code>/hub_assign &lt;Issue&gt; &lt;github_login&gt; &lt;Название&gt;</code>")
+		if !cb.Message.Chat.IsPrivate() {
+			b.sendText(chatID, "Откройте назначение в личном чате с ботом.")
+			return true
+		}
+		account := b.auth.GetUser(userID)
+		if account == nil || account.GitHubLogin == "" {
+			b.sendText(chatID, "Назначение доступно администратору с привязанным GitHub.")
+			return true
+		}
+		b.sendHubDashboardEntry(chatID, account.GitHubLogin, true)
 	case data == "adm_learn_proposals":
 		b.showAdminProposals(chatID)
 	case data == "adm_learn_skills":
