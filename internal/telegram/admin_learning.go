@@ -527,6 +527,14 @@ func (b *Bot) showLearnerSearchResultForAdmin(chatID int64, q string) {
 func (b *Bot) showAICCErrors(chatID int64) {
 	var sb strings.Builder
 	sb.WriteString("⚠️ <b>Журнал ошибок и состояния AI/Hub:</b>\n\n")
+	if b.hubAdmin != nil && b.hubAdmin.Enabled() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		health, err := b.readHubSyncHealth(ctx)
+		cancel()
+		if err == nil {
+			sb.WriteString("<b>GitHub</b>\n" + esc(health.text()) + "\n\n")
+		}
+	}
 	if b.hydrogen != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		st := b.hydrogen.Status(ctx)
@@ -663,7 +671,8 @@ func (b *Bot) startLearningWorkers(ctx context.Context) {
 	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
 
-	var lastReportCheck time.Time
+	var lastReportCheck, lastSyncCheck time.Time
+	var lastSyncIssue string
 	for {
 		select {
 		case <-ctx.Done():
@@ -690,6 +699,11 @@ func (b *Bot) startLearningWorkers(ctx context.Context) {
 						b.editOrSendHTML(u.ID, 0, "🌙 <b>Итог дня</b>\nЧто удалось? Что застопорилось? Наставник поможет выбрать один следующий шаг.", learningMenu([][]tgbotapi.InlineKeyboardButton{{learnButton("Ответить наставнику", "learn_followup"), learnButton("Уведомления", "learn_settings")}}))
 					}
 				}
+			}
+
+			if b.hubAdmin != nil && b.hubAdmin.Enabled() && time.Since(lastSyncCheck) >= 5*time.Minute {
+				lastSyncCheck = time.Now()
+				lastSyncIssue = b.monitorHubSync(ctx, lastSyncIssue)
 			}
 
 			if b.hubAdmin != nil && b.hubAdmin.Enabled() && b.cfg.GitHubStudyToken != "" && time.Since(lastReportCheck) >= 5*time.Minute {
