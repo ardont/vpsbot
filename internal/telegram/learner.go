@@ -34,6 +34,7 @@ func (b *Bot) getLearnerKeyboard(_ bool) tgbotapi.ReplyKeyboardMarkup {
 		tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("📅 Сегодня"), tgbotapi.NewKeyboardButton("🗺 Roadmap")),
 		tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("💬 Наставник"), tgbotapi.NewKeyboardButton("📚 Библиотека")),
 		tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("👤 Профиль"), tgbotapi.NewKeyboardButton("☰ Ещё")),
+		tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("🤝 Планы и помощники")),
 	)
 	kb.ResizeKeyboard = true
 	kb.InputFieldPlaceholder = "Задайте учебный вопрос"
@@ -160,6 +161,10 @@ func (b *Bot) handleLearningSessionMessage(msg *IncomingMessage, isAdmin bool) {
 		b.setLearnerInput(userID, nil)
 		b.showLearnerScheduleMenu(chatID, ghLogin, 0)
 		return
+	case "🤝 Планы и помощники", "Планы и согласования", "/plans":
+		b.setLearnerInput(userID, nil)
+		b.showLearnerPlans(chatID, ghLogin, 0, "")
+		return
 	case "🎯 Карьера", "/career":
 		b.setLearnerInput(userID, nil)
 		b.showLearnerCareerMenu(chatID, 0)
@@ -245,7 +250,7 @@ func (b *Bot) handleLearnerCallback(cb *tgbotapi.CallbackQuery, answerCb func(st
 
 	answerCb("", false)
 	switch data {
-	case "learn_main", "learn_today", "learn_tasks", "learn_more", "learn_profile", "learn_progress", "learn_ai", "learn_materials", "learn_schedule", "learn_career", "learn_team", "learn_settings":
+	case "learn_main", "learn_today", "learn_tasks", "learn_more", "learn_profile", "learn_progress", "learn_ai", "learn_materials", "learn_schedule", "learn_career", "learn_team", "learn_settings", "learn_plans":
 		b.setLearnerInput(userID, nil)
 	}
 
@@ -278,6 +283,9 @@ func (b *Bot) handleLearnerCallback(cb *tgbotapi.CallbackQuery, answerCb func(st
 	case data == "learn_profile_goal":
 		b.promptLearnerInput(chatID, userID, "profile_goal", "Напишите вашу учебную цель одним сообщением.")
 	case data == "learn_profile_hours":
+		if b.auth.IsAdmin(userID) {
+			b.setAdminMode(userID, "learning")
+		}
 		b.promptLearnerInput(chatID, userID, "profile_hours", "Сколько часов в неделю вы можете учиться? Например, 6,5.")
 	case data == "learn_help":
 		b.editOrSendHTML(chatID, msgID, "❓ <b>Помощь</b>\nСегодня — следующий шаг. В карточке темы можно отметить прохождение. Любой учебный вопрос можно написать прямо сюда.", learningMenu([][]tgbotapi.InlineKeyboardButton{{learnButton("⬅️ Назад", "learn_more")}}))
@@ -298,6 +306,10 @@ func (b *Bot) handleLearnerCallback(cb *tgbotapi.CallbackQuery, answerCb func(st
 		b.showLearnerMaterialsMenu(chatID, msgID)
 	case data == "learn_schedule":
 		b.showLearnerScheduleMenu(chatID, ghLogin, msgID)
+	case data == "learn_plans":
+		b.showLearnerPlans(chatID, ghLogin, msgID, "")
+	case strings.HasPrefix(data, "learn_plan:"):
+		b.showLearnerPlans(chatID, ghLogin, msgID, strings.TrimPrefix(data, "learn_plan:"))
 	case data == "learn_career":
 		b.showLearnerCareerMenu(chatID, msgID)
 	case data == "learn_team":
@@ -538,15 +550,8 @@ type hubContextView struct {
 		Start  string `json:"start"`
 		Status string `json:"status"`
 	} `json:"sessions"`
-	Proposals []struct {
-		ID    string `json:"id"`
-		Title string `json:"title"`
-		Items []struct {
-			Block json.RawMessage `json:"block"`
-		} `json:"items"`
-		Digest string `json:"digest"`
-	} `json:"proposals"`
-	Requests []struct {
+	Proposals []learningProposal `json:"proposals"`
+	Requests  []struct {
 		ID       string `json:"id"`
 		Type     string `json:"type"`
 		Status   string `json:"status"`
@@ -588,6 +593,9 @@ type hubContextView struct {
 }
 
 func (b *Bot) fetchContextView(ghLogin string) (*hubContextView, error) {
+	if b.hubCli == nil {
+		return nil, fmt.Errorf("Learning Hub не подключён")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	raw, err := b.hubCli.GetContext(ctx, ghLogin)
@@ -652,6 +660,7 @@ func (b *Bot) showLearnerToday(chatID int64, ghLogin string, msgID int) {
 	}
 	rows := [][]tgbotapi.InlineKeyboardButton{
 		{learnButton("📖 Продолжить обучение", "learn_continue")},
+		{learnButton("🤝 Планы и помощники", "learn_plans")},
 		{learnButton("📝 Мои задания", "learn_tasks"), learnButton("🔁 Повторение", "learn_rank")},
 		{learnButton("🗓 Расписание", "learn_schedule"), learnButton("🗺 Roadmap", "learn_road:0")},
 	}
@@ -866,23 +875,13 @@ func (b *Bot) showLearnerScheduleMenu(chatID int64, ghLogin string, msgID int) {
 			sb.WriteString(fmt.Sprintf("• %s — <code>%s</code>\n", html.EscapeString(s.Title), html.EscapeString(s.Start)))
 		}
 	}
-	var rows [][]tgbotapi.InlineKeyboardButton
-	for i, p := range v.Proposals {
-		if i >= 2 {
-			break
-		}
-		sb.WriteString(fmt.Sprintf("\n🤝 План на согласовании: <b>%s</b>\n", html.EscapeString(p.Title)))
-		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("✅ Принять план %d", i+1), "learn_appr_ok:"+p.ID+":"+shortRef(p.Digest)),
-			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("❌ Отклонить план %d", i+1), "learn_appr_no:"+p.ID+":"+shortRef(p.Digest)),
-		))
-	}
-	rows = append(rows,
+	rows := [][]tgbotapi.InlineKeyboardButton{
+		{learnButton("🤝 Планы и согласования", "learn_plans")},
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("🕒 Изменить доступность", "learn_ask_avail"),
 			tgbotapi.NewInlineKeyboardButtonData("🏠 Главное меню", "learn_main"),
 		),
-	)
+	}
 	b.editOrSendHTML(chatID, msgID, sb.String(), tgbotapi.NewInlineKeyboardMarkup(rows...))
 }
 
@@ -1336,7 +1335,7 @@ func (b *Bot) submitPlanApproval(chatID int64, ghLogin, rest, decision string) {
 			if proposal.ID == id && shortRef(proposal.Digest) == digest {
 				if decision == "approve" {
 					for _, item := range proposal.Items {
-						if len(item.Block) > 0 {
+						if item.Block != nil {
 							b.sendText(chatID, "Посмотрите материалы, критерии, сроки и условия автовыдачи в разделе согласований дашборда.")
 							b.sendHubDashboardLink(chatID, ghLogin)
 							return
@@ -1350,7 +1349,7 @@ func (b *Bot) submitPlanApproval(chatID int64, ghLogin, rest, decision string) {
 		}
 	}
 	if !matched {
-		b.sendText(chatID, "Этот план изменился. Откройте расписание заново.")
+		b.sendText(chatID, "Этот план изменился. Откройте «Планы и помощники» заново.")
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

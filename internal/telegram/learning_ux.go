@@ -48,6 +48,7 @@ func learnURL(label, target string) []tg.InlineKeyboardButton {
 
 func (b *Bot) showLearnerMore(chatID, userID int64, msgID int) {
 	rows := [][]tg.InlineKeyboardButton{
+		{learnButton("🤝 Планы и помощники", "learn_plans")},
 		{learnButton("🎯 Карьера", "learn_career"), learnButton("👥 Команда", "learn_team")},
 		{learnButton("🌐 Дашборд", "learn_dashboard"), learnButton("❓ Помощь", "learn_help")},
 		{learnButton("⬅️ Сегодня", "learn_today")},
@@ -56,6 +57,129 @@ func (b *Bot) showLearnerMore(chatID, userID int64, msgID int) {
 		rows = append(rows, []tg.InlineKeyboardButton{learnButton("⚙️ Учебный кабинет", "learn_cabinet")})
 	}
 	b.editOrSendHTML(chatID, msgID, "☰ <b>Ещё</b>", learningMenu(rows))
+}
+
+type learningProposal struct {
+	ID        string                     `json:"id"`
+	Title     string                     `json:"title"`
+	Owner     string                     `json:"owner"`
+	Reason    string                     `json:"reason"`
+	Affected  []string                   `json:"affected"`
+	Approvals map[string]json.RawMessage `json:"approvals"`
+	Digest    string                     `json:"digest"`
+	Items     []struct {
+		Title string  `json:"title"`
+		Hours float64 `json:"hours"`
+		Date  string  `json:"date"`
+		Block *struct {
+			TheoryURL   string `json:"theory_url"`
+			PracticeURL string `json:"practice_url"`
+			Criteria    string `json:"criteria"`
+		} `json:"block"`
+	} `json:"items"`
+}
+
+func (b *Bot) showLearnerPlans(chatID int64, login string, msgID int, proposalID string) {
+	view, err := b.fetchContextView(login)
+	if err != nil {
+		b.sendText(chatID, "Не удалось загрузить планы. Попробуйте ещё раз.")
+		return
+	}
+	var body strings.Builder
+	var rows [][]tg.InlineKeyboardButton
+	if proposalID == "" {
+		body.WriteString("🤝 <b>Планы и помощники</b>\n\n<b>Планы и согласования</b>\n")
+		if len(view.Proposals) == 0 {
+			body.WriteString("Новых предложений пока нет.\n")
+		}
+		for i, proposal := range view.Proposals {
+			rows = append(rows, []tg.InlineKeyboardButton{
+				learnButton(fmt.Sprintf("%d. %s", i+1, truncateRunes(proposal.Title, 48)), "learn_plan:"+proposal.ID),
+			})
+		}
+		if len(view.Proposals) > 0 {
+			body.WriteString("Откройте предложение, чтобы прочитать темы, сроки и нагрузку. Общий план вступает в силу, когда его подтвердят все участники.\n")
+		}
+		if len(view.Plans) > 0 {
+			body.WriteString("\n<b>Действующие планы</b>\n")
+			for i, plan := range view.Plans {
+				if i == 8 {
+					body.WriteString("Остальные планы доступны в дашборде.\n")
+					break
+				}
+				body.WriteString("• " + esc(plan.Title) + "\n")
+			}
+		}
+		if view.Onboarding == nil || view.Onboarding.WeeklyHours == nil {
+			body.WriteString("\nСколько часов в обычную неделю вы можете выделить на обучение?")
+		} else {
+			fmt.Fprintf(&body, "\nДоступно по профилю: %g ч в неделю.", *view.Onboarding.WeeklyHours)
+		}
+		rows = append(rows, []tg.InlineKeyboardButton{learnButton("🕒 Часы в неделю", "learn_profile_hours"), learnButton("💬 Наставник", "learn_ai")})
+		if b.auth.IsAdmin(chatID) {
+			rows = append(rows, learnURL("🗺 Карта из 74 компетенций · на утверждение",
+				"https://github.com/ardont/tehpodderjka/blob/6194f27/curriculum/preparation/competencies.proposed.json"))
+		}
+	} else {
+		found := false
+		for _, proposal := range view.Proposals {
+			if proposal.ID != proposalID {
+				continue
+			}
+			found = true
+			fmt.Fprintf(&body, "<b>%s</b>\n", esc(proposal.Title))
+			scope := "Личный план"
+			if proposal.Owner == "" {
+				scope = "Общий план"
+			}
+			fmt.Fprintf(&body, "%s · подтверждений %d из %d\n\n%s\n", scope, len(proposal.Approvals), len(proposal.Affected), esc(proposal.Reason))
+			var total float64
+			structured := false
+			for _, item := range proposal.Items {
+				total += item.Hours
+				structured = structured || item.Block != nil
+			}
+			fmt.Fprintf(&body, "\n<b>Объём блоков в предложении: %g ч</b>\n", total)
+			for i, item := range proposal.Items {
+				line := fmt.Sprintf("\n<b>%d. %s</b> · %g ч", i+1, esc(item.Title), item.Hours)
+				if item.Date != "" {
+					line += " · до " + esc(item.Date)
+				}
+				if item.Block != nil {
+					line += "\n" + esc(item.Block.Criteria)
+				}
+				if body.Len()+len(line) > 3500 {
+					body.WriteString("\nПолный список блоков доступен в дашборде.\n")
+					break
+				}
+				body.WriteString(line + "\n")
+				if item.Block != nil {
+					links := append(learnURL(fmt.Sprintf("%d. Теория", i+1), item.Block.TheoryURL), learnURL(fmt.Sprintf("%d. Практика", i+1), item.Block.PracticeURL)...)
+					if len(links) > 0 {
+						rows = append(rows, links)
+					}
+				}
+			}
+			if _, voted := proposal.Approvals[login]; voted {
+				body.WriteString("\nВаше решение уже учтено.")
+			} else if structured {
+				body.WriteString("\nПодтвердите блоки в дашборде после проверки материалов и критериев. Hub выдаёт их по одному с учётом предпосылок и доступного времени.")
+			} else {
+				ref := proposal.ID + ":" + shortRef(proposal.Digest)
+				rows = append(rows, []tg.InlineKeyboardButton{
+					learnButton("✅ Подтвердить", "learn_appr_ok:"+ref),
+					learnButton("Отклонить", "learn_appr_no:"+ref),
+				})
+			}
+			break
+		}
+		if !found {
+			body.WriteString("Это предложение больше не ждёт согласования.")
+		}
+		rows = append(rows, []tg.InlineKeyboardButton{learnButton("⬅️ К планам", "learn_plans")})
+	}
+	rows = append(rows, []tg.InlineKeyboardButton{learnButton("🌐 Дашборд", "learn_dashboard"), learnButton("📅 Сегодня", "learn_today")})
+	b.editOrSendHTML(chatID, msgID, body.String(), learningMenu(rows))
 }
 
 func (b *Bot) showLearnerProfile(chatID int64, login string, msgID int) {

@@ -443,6 +443,11 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			b.sendHubDashboardLink(msg.Chat.ID, ghLogin)
 			return
 		}
+	case "🤝 Планы и помощники", "Планы и согласования":
+		if b.auth.IsAdmin(userID) && msg.Chat.IsPrivate() {
+			b.showLearnerPlans(msg.Chat.ID, b.auth.GetGitHubLogin(userID), 0, "")
+			return
+		}
 	case "🖥 Сервер":
 		if b.auth.IsAdmin(userID) {
 			b.showAllFunctionsMenu(msg.Chat.ID, 0)
@@ -483,6 +488,11 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 				return
 			}
 			b.sendHubDashboardLink(msg.Chat.ID, ghLogin)
+			return
+		case "/plans":
+			if b.auth.IsAdmin(userID) && msg.Chat.IsPrivate() {
+				b.showLearnerPlans(msg.Chat.ID, b.auth.GetGitHubLogin(userID), 0, "")
+			}
 			return
 
 		case "/learn":
@@ -1805,6 +1815,7 @@ func (b *Bot) syncRoleCommands(chatID, userID int64) {
 			{Command: "today", Description: "План на сегодня"},
 			{Command: "continue", Description: "Продолжить обучение"},
 			{Command: "roadmap", Description: "Мой Roadmap и прогресс"},
+			{Command: "plans", Description: "Планы и согласования"},
 			{Command: "done", Description: "Отметить пройденную тему"},
 			{Command: "check", Description: "Проверить знания / опрос"},
 			{Command: "repeat", Description: "Темы для повторения"},
@@ -1819,6 +1830,7 @@ func (b *Bot) syncRoleCommands(chatID, userID int64) {
 			{Command: "start", Description: "Главное меню SuperBot"},
 			{Command: "menu", Description: "Интерактивные разделы и клавиатура"},
 			{Command: "learn", Description: "Учебный режим Antigravity Learning"},
+			{Command: "plans", Description: "Мои планы и согласования"},
 			{Command: "dashboard", Description: "Открыть DS Learning Hub"},
 			{Command: "hub_assign", Description: "Назначить Issue участнику Hub"},
 			{Command: "services", Description: "Управление сервисами VPS"},

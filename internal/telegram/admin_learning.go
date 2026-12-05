@@ -46,6 +46,7 @@ func (b *Bot) getAdminLearningCabinetKeyboard() tgbotapi.ReplyKeyboardMarkup {
 	keyboard := tgbotapi.NewReplyKeyboard(
 		tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("🎓 Моё обучение"), tgbotapi.NewKeyboardButton("⚙️ Управление")),
 		tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("🌐 Дашборд"), tgbotapi.NewKeyboardButton("🖥 SuperBot")),
+		tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("🤝 Планы и помощники")),
 	)
 	keyboard.ResizeKeyboard = true
 	return keyboard
@@ -129,6 +130,7 @@ func (b *Bot) handleAdminLearningCallback(cb *tgbotapi.CallbackQuery, answerCb f
 	case data == "adm_learn_plans":
 		b.showAdminLearningSection(chatID, msgID, "📅 Учебные планы", [][]tgbotapi.InlineKeyboardButton{
 			{learnButton("Планы и согласования", "adm_learn_proposals"), learnButton("Назначить задание", "adm_learn_assign")},
+			{learnButton("Мои планы и помощники", "learn_plans")},
 			{learnButton("Расписание", "learn_schedule"), learnButton("Веб-кабинет", "adm_learn_dashboard")},
 		})
 	case data == "adm_learn_program":

@@ -261,7 +261,7 @@ func TestLearningNavigationPersistsModeAndKeepsCallbacksShort(t *testing.T) {
 	var replies []string
 	var mu sync.Mutex
 	b, _ := newTestBot(t, &engineer, &replies, &mu)
-	labels := [][]string{{"📅 Сегодня", "🗺 Roadmap"}, {"💬 Наставник", "📚 Библиотека"}, {"👤 Профиль", "☰ Ещё"}}
+	labels := [][]string{{"📅 Сегодня", "🗺 Roadmap"}, {"💬 Наставник", "📚 Библиотека"}, {"👤 Профиль", "☰ Ещё"}, {"🤝 Планы и помощники"}}
 	kb := b.getLearnerKeyboard(true)
 	if len(kb.Keyboard) != len(labels) {
 		t.Fatalf("rows: %d", len(kb.Keyboard))
@@ -293,5 +293,37 @@ func TestLearningNavigationPersistsModeAndKeepsCallbacksShort(t *testing.T) {
 	}
 	if len("learn_rep_"+shortRef(strings.Repeat("b", 64))) > 64 {
 		t.Fatal("report callback exceeds Telegram limit")
+	}
+}
+
+func TestLearnerCanReadScopedPlanWithExistingApprovals(t *testing.T) {
+	var engineer int32
+	var replies []string
+	var mu sync.Mutex
+	b, _ := newTestBot(t, &engineer, &replies, &mu)
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/context" || r.Header.Get("X-Learning-Participant") != "violettanesterova" {
+			t.Errorf("unexpected Hub request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte(`{"participant":"violettanesterova","proposals":[{
+			"id":"week","title":"Общий старт","reason":"Начинаем с базы","affected":["ardont","violettanesterova","zaharoleynikov1"],
+			"approvals":{"ardont":{"decision":"approve"}},"items":[{"title":"Векторы","hours":0.5,
+			"block":{"criteria":"Объяснить скалярное произведение","theory_url":"https://example.com/vectors"}}]}]}`))
+	}))
+	defer hub.Close()
+	b.hubCli = learninghub.NewClient(hub.URL, strings.Repeat("x", 32))
+	chat := &tgbotapi.Chat{ID: 100002, Type: "private"}
+	user := &tgbotapi.User{ID: chat.ID}
+	b.handleMessage(&IncomingMessage{Message: tgbotapi.Message{Chat: chat, From: user, Text: "/plans"}})
+	b.handleLearnerCallback(&tgbotapi.CallbackQuery{Data: "learn_plan:week", From: user, Message: &tgbotapi.Message{Chat: chat}}, func(string, bool) {})
+	mu.Lock()
+	defer mu.Unlock()
+	got := strings.Join(replies, "\n")
+	for _, expected := range []string{"Планы и согласования", "Сколько часов", "Общий старт", "подтверждений 1 из 3", "Векторы", "Объяснить скалярное произведение", "Подтвердите блоки в дашборде"} {
+		if !strings.Contains(got, expected) {
+			t.Errorf("missing %q in %s", expected, got)
+		}
 	}
 }
