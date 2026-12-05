@@ -677,17 +677,17 @@ func (b *Bot) startLearningWorkers(ctx context.Context) {
 
 			if b.learnPrefs != nil {
 				for _, u := range b.auth.ListUsers() {
-					if u.GitHubLogin == "" {
+					if u.GitHubLogin == "" || (!b.auth.IsLearner(u.ID) && !b.auth.IsAdmin(u.ID)) {
 						continue
 					}
 					pref := b.learnPrefs.Get(u.ID)
 					if pref.MorningPlan && nowMSK.Hour() == 9 && pref.LastMorningDay != day {
 						b.learnPrefs.MarkSent(u.ID, "morning", day)
-						b.showLearnerToday(u.ID, u.GitHubLogin, 0)
+						b.sendMorningFollowup(u.ID, u.GitHubLogin)
 					}
 					if pref.EveningCheckin && nowMSK.Hour() == 21 && pref.LastEveningDay != day {
 						b.learnPrefs.MarkSent(u.ID, "evening", day)
-						b.sendText(u.ID, "🌙 <b>Вечерний check-in:</b>\nКак прошёл учебный день? Напишите пару слов Hydrogen — подведём итог и скорректируем завтрашний план.")
+						b.editOrSendHTML(u.ID, 0, "🌙 <b>Итог дня</b>\nЧто удалось? Что застопорилось? Наставник поможет выбрать один следующий шаг.", learningMenu([][]tgbotapi.InlineKeyboardButton{{learnButton("Ответить наставнику", "learn_followup"), learnButton("Уведомления", "learn_settings")}}))
 					}
 				}
 			}

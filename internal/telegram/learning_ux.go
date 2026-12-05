@@ -86,6 +86,7 @@ func (b *Bot) showLearnerProfile(chatID int64, login string, msgID int) {
 		{learnButton("🗓 Доступное время", "learn_schedule"), learnButton("🔔 Уведомления", "learn_settings")},
 		{learnButton("🚀 Настройка в диалоге", "learn_onboarding"), learnButton("🌐 Веб-профиль", "learn_dashboard")},
 		{learnButton("📊 Мой прогресс", "learn_progress"), learnButton("⬅️ Сегодня", "learn_today")},
+		{learnButton("📤 Резюме для команды и ChatGPT", "learn_publish_profile")},
 	}))
 }
 

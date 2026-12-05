@@ -265,6 +265,14 @@ func (b *Bot) handleLearnerCallback(cb *tgbotapi.CallbackQuery, answerCb func(st
 		b.setLearnerInput(userID, nil)
 		b.setAdminMode(userID, "cabinet")
 		b.sendPersistentKeyboard(chatID, "🎓 <b>Учебный кабинет</b>")
+	case data == "learn_publish_profile":
+		b.previewOnboardingPublication(chatID, userID, ghLogin)
+	case data == "learn_followup":
+		if b.auth.IsAdmin(userID) {
+			b.setAdminMode(userID, "learning")
+			b.sendLearnerKeyboard(chatID, true, "💬 <b>Учебный наставник</b>")
+		}
+		b.promptLearnerInput(chatID, userID, "followup", "Как прошло обучение? Напишите, что успели, что помешало и сколько времени есть на следующий шаг.")
 	case data == "learn_profile":
 		b.showLearnerProfile(chatID, ghLogin, msgID)
 	case data == "learn_profile_goal":
@@ -399,6 +407,8 @@ func (b *Bot) processLearnerInput(chatID, userID int64, ghLogin string, st *lear
 	defer cancel()
 
 	switch st.Kind {
+	case "followup":
+		b.handleLearnerHydrogen(chatID, userID, ghLogin, "Мой итог дня: "+text+"\nИспользуй мой учебный контекст. Спроси одно уточнение при необходимости и предложи один посильный следующий шаг. Не меняй утверждённые планы без согласования.", 0)
 	case "profile_goal", "profile_hours":
 		b.editLearningProfile(chatID, ghLogin, st.Kind, text)
 	case "topic_proof":
