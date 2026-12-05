@@ -518,7 +518,10 @@ type hubContextView struct {
 	Participant string   `json:"participant"`
 	Goals       []string `json:"goals"`
 	Priorities  []string `json:"priorities"`
-	Skills      []struct {
+	ReviewDue   []struct {
+		Title string `json:"title"`
+	} `json:"review_due"`
+	Skills []struct {
 		CompetencyID string `json:"competency_id"`
 		Level        int    `json:"level"`
 	} `json:"skills"`
@@ -536,8 +539,11 @@ type hubContextView struct {
 		Status string `json:"status"`
 	} `json:"sessions"`
 	Proposals []struct {
-		ID     string `json:"id"`
-		Title  string `json:"title"`
+		ID    string `json:"id"`
+		Title string `json:"title"`
+		Items []struct {
+			Block json.RawMessage `json:"block"`
+		} `json:"items"`
 		Digest string `json:"digest"`
 	} `json:"proposals"`
 	Requests []struct {
@@ -617,10 +623,14 @@ func (b *Bot) showLearnerToday(chatID int64, ghLogin string, msgID int) {
 	if len(v.Plans) == 0 {
 		text += "Учебный план пока не согласован. Обсудите направление с наставником.\n"
 	}
-	for _, p := range v.Progress {
-		if p.Status == "needs_review" {
-			text += "К повторению: " + esc(p.Title) + "\n"
-			break
+	if len(v.ReviewDue) > 0 {
+		text += "К повторению: " + esc(v.ReviewDue[0].Title) + "\n"
+	} else {
+		for _, p := range v.Progress {
+			if p.Status == "needs_review" {
+				text += "К повторению: " + esc(p.Title) + "\n"
+				break
+			}
 		}
 	}
 	var soon time.Time
@@ -1286,9 +1296,11 @@ func (b *Bot) showLearnerRank(chatID int64, ghLogin string) {
 	}
 	var res struct {
 		Topics []struct {
-			ID    string `json:"id"`
-			Title string `json:"title"`
-			Track string `json:"track"`
+			ID      string            `json:"id"`
+			Title   string            `json:"title"`
+			Track   string            `json:"track"`
+			Reasons map[string]string `json:"reasons"`
+			Unknown []string          `json:"unknown"`
 		} `json:"topics"`
 	}
 	_ = json.Unmarshal(raw, &res)
@@ -1298,7 +1310,16 @@ func (b *Bot) showLearnerRank(chatID int64, ghLogin string) {
 		if i >= 6 {
 			break
 		}
-		sb.WriteString(fmt.Sprintf("• <code>%s</code> %s (<i>%s</i>)\n", html.EscapeString(t.ID), html.EscapeString(t.Title), html.EscapeString(t.Track)))
+		sb.WriteString("• " + esc(t.Title) + "\n")
+		for _, key := range []string{"common_plan", "skill_gap", "deadline", "review_due", "career_goals", "unlocks_topics", "market_demand", "personal_interest"} {
+			if explanation := t.Reasons[key]; explanation != "" {
+				sb.WriteString("  " + esc(explanation) + "\n")
+				break
+			}
+		}
+		if i == 0 && len(t.Unknown) > 0 {
+			sb.WriteString("  Часть данных неизвестна. Приоритеты показаны в безопасном порядке плана.\n")
+		}
 	}
 	b.sendText(chatID, sb.String())
 }
@@ -1313,6 +1334,15 @@ func (b *Bot) submitPlanApproval(chatID int64, ghLogin, rest, decision string) {
 	if err == nil {
 		for _, proposal := range view.Proposals {
 			if proposal.ID == id && shortRef(proposal.Digest) == digest {
+				if decision == "approve" {
+					for _, item := range proposal.Items {
+						if len(item.Block) > 0 {
+							b.sendText(chatID, "Посмотрите материалы, критерии, сроки и условия автовыдачи в разделе согласований дашборда.")
+							b.sendHubDashboardLink(chatID, ghLogin)
+							return
+						}
+					}
+				}
 				digest = proposal.Digest
 				matched = true
 				break
