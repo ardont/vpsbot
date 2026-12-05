@@ -1167,7 +1167,7 @@ func (b *Bot) handleLearnerContinue(chatID, userID int64, ghLogin string) {
 }
 
 func (b *Bot) startLearnerOnboarding(chatID, userID int64, ghLogin string) {
-	b.handleLearnerHydrogen(chatID, userID, ghLogin, "Проведи индивидуальный onboarding. Сначала вызови hub_get_context и предложи продолжить с уже заполненными данными. Уточняй по одному шагу: цель и срок, интересы и специализация, доступные часы, расписание и часовой пояс, самооценка, ранее пройденные материалы. Покажи итог и после моего явного подтверждения вызови hub_save_onboarding. Самооценка не меняет подтверждённые уровни L0–L5.", 0)
+	b.handleLearnerHydrogen(chatID, userID, ghLogin, "Проведи индивидуальный onboarding. Сначала вызови hub_get_context и предложи продолжить с уже заполненными данными. Уточняй по одному шагу: цель и срок, интересы и специализация, доступные часы, расписание и часовой пояс, самооценка, ранее пройденные материалы. Покажи итог и после моего явного подтверждения вызови hub_save_onboarding с полем goals (строка до 1000 символов), например {\"goals\":\"Освоить Python для анализа данных\"}. При повторе используй подтверждённые ответы из этого диалога. Самооценка не меняет подтверждённые уровни L0–L5.", 0)
 }
 
 func (b *Bot) handleLearnerAttachment(msg *IncomingMessage, ghLogin string) {
@@ -1388,11 +1388,13 @@ func (b *Bot) handleLearnerHydrogen(chatID, userID int64, ghLogin, prompt string
 		_, _ = b.api.Send(edit)
 	})
 
+	incident, onboarding := b.handleLearningDiagnostics(userID, res, err)
+
 	if err != nil {
 		if sentWait.MessageID > 0 {
-			b.editOrSendHTML(chatID, sentWait.MessageID, "⚠️ Наставник не смог ответить. Попробуйте ещё раз.", learningMenu(nil))
+			b.editOrSendHTML(chatID, sentWait.MessageID, "⚠️ Наставник не завершил запрос. Попробуйте ещё раз."+incident, learningMenu(nil))
 		} else {
-			b.sendText(chatID, "⚠️ Наставник не смог ответить. Попробуйте ещё раз.")
+			b.sendText(chatID, "⚠️ Наставник не завершил запрос. Попробуйте ещё раз."+incident)
 		}
 		return
 	}
@@ -1400,8 +1402,12 @@ func (b *Bot) handleLearnerHydrogen(chatID, userID int64, ghLogin, prompt string
 	if sentWait.MessageID > 0 {
 		_, _ = b.api.Request(tgbotapi.NewDeleteMessage(chatID, sentWait.MessageID))
 	}
-	formatted := formatter.ConvertMarkdownToTelegramHTML(res.Reply)
-	b.sendHTMLChunked(chatID, formatted.HTMLText, nil, replyToMsgID)
+	if onboarding != "" {
+		b.sendText(chatID, onboarding+incident)
+	} else {
+		formatted := formatter.ConvertMarkdownToTelegramHTML(res.Reply)
+		b.sendHTMLChunked(chatID, formatted.HTMLText, nil, replyToMsgID)
+	}
 
 	for _, act := range res.PendingActions {
 		nonce := b.registerPendingAction(userID, ghLogin, act)

@@ -49,6 +49,8 @@ type Bot struct {
 	learnInputs         map[int64]*learnerPromptState
 	learnPendingActions map[string]*pendingHubAction
 	adminReportRefs     map[string][2]string
+	learningAlerts      map[int64]time.Time
+	onboardingFailures  map[int64]time.Time
 	adminModeMu         sync.RWMutex
 	adminMode           map[int64]string
 	sessions            map[int64]string

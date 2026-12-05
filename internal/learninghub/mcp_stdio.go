@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -117,6 +118,9 @@ func dispatchMCP(cli *Client, participant string, req mcpRequest) mcpResponse {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		text, isErr := execMCPTool(ctx, cli, participant, p.Name, string(p.Arguments))
+		if isErr && p.Name != "hub_save_onboarding" && knownLearningTool(p.Name) && !strings.Contains(text, `"hub_request_failed"`) {
+			appendToolDiagnostic(ToolDiagnostic{Tool: p.Name, Code: "tool_error"})
+		}
 		return mcpResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -172,8 +176,8 @@ func mcpToolSpecs() []map[string]any {
 			"solved_problems": map[string]any{"type": "string"},
 			"statement":       map[string]any{"type": "string", "description": "Exact summary of what the participant completed or struggled with"},
 		}, []string{"title", "statement"}),
-		t("hub_save_onboarding", "Save private onboarding answers and previously completed handbook chapters (does NOT alter L0-L5 levels or publish to GitHub).", map[string]any{
-			"goals":              map[string]any{"type": "string"},
+		t("hub_save_onboarding", "Save confirmed private onboarding answers. Call with one top-level object, for example {\"goals\":\"Learn Python for data analysis\",\"weekly_hours\":5}. Do not read files to discover parameters. Does not alter L0-L5 or publish to GitHub.", map[string]any{
+			"goals":              map[string]any{"type": "string", "minLength": 1, "maxLength": 1000, "description": "Confirmed learning goal, plain text. Required."},
 			"target_timing":      map[string]any{"type": "string"},
 			"interests":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			"weekly_hours":       map[string]any{"type": "number"},
@@ -271,11 +275,16 @@ func execMCPTool(ctx context.Context, cli *Client, participant, name, rawArgs st
 		}
 		out, err = cli.CommandParticipant(ctx, participant, "progress", NewIdempotencyKey("prog"), a)
 	case "hub_save_onboarding":
-		var a map[string]any
-		if e := json.Unmarshal([]byte(rawArgs), &a); e != nil {
-			return `{"error":"invalid arguments"}`, true
+		payload, code := onboardingPayload(rawArgs)
+		if payload == nil {
+			appendToolDiagnostic(ToolDiagnostic{Tool: name, Code: code})
+			return onboardingArgumentError(code), true
 		}
-		out, err = cli.CommandParticipant(ctx, participant, "onboarding", NewIdempotencyKey("onb"), a)
+		// Client retries transient transport/502/503/504 failures with this same idempotency key.
+		out, err = cli.CommandParticipant(ctx, participant, "onboarding", NewIdempotencyKey("onb"), payload)
+		if err == nil {
+			appendToolDiagnostic(ToolDiagnostic{Tool: name, Code: code})
+		}
 	case "hub_request_cloud":
 		var a struct {
 			Type        string   `json:"type"`
@@ -358,7 +367,13 @@ func execMCPTool(ctx context.Context, cli *Client, participant, name, rawArgs st
 	}
 
 	if err != nil {
-		b, _ := json.Marshal(map[string]string{"error": err.Error()})
+		status := 0
+		var httpErr *APIError
+		if errors.As(err, &httpErr) {
+			status = httpErr.Status
+		}
+		appendToolDiagnostic(ToolDiagnostic{Tool: name, Code: "hub_error", HTTP: status})
+		b, _ := json.Marshal(map[string]any{"error": "hub_request_failed", "http_status": status})
 		return string(b), true
 	}
 	if len(out) > 24000 {

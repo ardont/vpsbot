@@ -89,8 +89,9 @@ type agyRunnerFunc func(ctx context.Context, runAsUser, bin string, args []strin
 
 // AskResult returns Hydrogen's response alongside any server-staged PendingActions awaiting Telegram button confirmation.
 type AskResult struct {
-	Reply          string
-	PendingActions []PendingAction
+	Reply           string
+	PendingActions  []PendingAction
+	ToolDiagnostics []ToolDiagnostic
 }
 
 // Hydrogen executes isolated educational turns using real Gemini 4 Hydrogen via Antigravity CLI.
@@ -833,6 +834,7 @@ func (h *Hydrogen) AskDetailed(ctx context.Context, userID int64, githubLogin, u
 	pendingFile := filepath.Join(tmpDir, fmt.Sprintf("pending-%d-%d.jsonl", userID, time.Now().UnixNano()))
 	_ = os.Remove(pendingFile)
 	defer os.Remove(pendingFile)
+	defer os.Remove(pendingFile + ".diagnostics")
 
 	args := []string{
 		"-p=" + prompt,
@@ -871,6 +873,7 @@ func (h *Hydrogen) AskDetailed(ctx context.Context, userID int64, githubLogin, u
 	elapsedMs := time.Since(started).Milliseconds()
 	atomic.StoreInt64(&h.lastDuration, elapsedMs)
 
+	diagnostics := readToolDiagnostics(pendingFile)
 	var envResp struct {
 		ConversationID string `json:"conversation_id"`
 		Status         string `json:"status"`
@@ -893,13 +896,13 @@ func (h *Hydrogen) AskDetailed(ctx context.Context, userID int64, githubLogin, u
 			h.saveSession(sess)
 		}
 		h.setLastError(errMsg)
-		return nil, fmt.Errorf("Gemini 4 Hydrogen (%s) сейчас недоступен: %s", st.ActiveModel, errMsg)
+		return &AskResult{ToolDiagnostics: diagnostics}, fmt.Errorf("Gemini 4 Hydrogen (%s) сейчас недоступен: %s", st.ActiveModel, errMsg)
 	}
 
 	reply := strings.TrimSpace(envResp.Response)
 	if reply == "" {
 		h.setLastError("empty response from Hydrogen")
-		return nil, fmt.Errorf("Gemini 4 Hydrogen (%s) вернул пустой ответ", st.ActiveModel)
+		return &AskResult{ToolDiagnostics: diagnostics}, fmt.Errorf("Gemini 4 Hydrogen (%s) вернул пустой ответ", st.ActiveModel)
 	}
 
 	pendingActions := readPendingActions(pendingFile)
@@ -911,7 +914,7 @@ func (h *Hydrogen) AskDetailed(ctx context.Context, userID int64, githubLogin, u
 	sess.TurnCount++
 	sess.HistorySummary = truncateStr(userText+" -> "+reply, 500)
 	h.saveSession(sess)
-	return &AskResult{Reply: reply, PendingActions: pendingActions}, nil
+	return &AskResult{Reply: reply, PendingActions: pendingActions, ToolDiagnostics: diagnostics}, nil
 }
 
 func readPendingActions(path string) []PendingAction {
