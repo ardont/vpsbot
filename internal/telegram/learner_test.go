@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"vpsbot/internal/antigravity"
@@ -251,5 +253,228 @@ func TestLearnerStrictlyIsolatedFromAntigravityAndServer(t *testing.T) {
 	}
 	if !foundConfirm {
 		t.Fatalf("expected owner server confirmation to succeed after rejecting hijack attempt, got replies: %v", replies)
+	}
+}
+
+func TestLearnerMarkdownPlanAndDynamicCoach(t *testing.T) {
+	var agyCalled int32
+	var replies []string
+	var docCount int32
+	var mu sync.Mutex
+
+	tmp := t.TempDir()
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/sendDocument") {
+			atomic.AddInt32(&docCount, 1)
+		}
+		_ = r.ParseForm()
+		if txt := r.FormValue("text"); txt != "" {
+			mu.Lock()
+			replies = append(replies, txt)
+			mu.Unlock()
+		}
+		if strings.HasSuffix(r.URL.Path, "/getMe") {
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"Karita","username":"karita_test_bot"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":43}}`))
+	}))
+	t.Cleanup(tgSrv.Close)
+
+	botAPI, err := tgbotapi.NewBotAPIWithAPIEndpoint("123:test", tgSrv.URL+"/bot%s/%s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/context" {
+			_, _ = w.Write([]byte(`{"participant":"violettanesterova","goals":["DS"],"plans":[{"id":"p1","horizon":"today","title":"Линейная регрессия","items":[{"title":"Глава 2.1","hours":1.5}]}],"assignments":[{"issue":12,"title":"MSE на Python","status":"open"}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(hubSrv.Close)
+
+	authStore, _ := auth.NewStore(filepath.Join(tmp, "users.json"), 100001)
+	_ = authStore.BindGitHubLogin(100001, "ardont", auth.RoleAdmin)
+	_ = authStore.BindGitHubLogin(100002, "violettanesterova", auth.RoleLearner)
+	groupStore, _ := auth.NewGroupStore(filepath.Join(tmp, "groups.json"), 100001)
+	projMgr, _ := projects.NewManager(filepath.Join(tmp, "projects.json"), tmp)
+
+	cfg := &config.Config{
+		TelegramBotToken:     "123:test",
+		TelegramAdminID:      100001,
+		AntigravityAPIURL:    hubSrv.URL,
+		HubBaseURL:           hubSrv.URL,
+		HubOperatorToken:     strings.Repeat("o", 32),
+		HubBootstrapToken:    strings.Repeat("a", 32),
+		HydrogenAgyBin:       "/bin/true",
+		HydrogenSandboxHome:  filepath.Join(tmp, "sandbox"),
+		HydrogenSettingsFile: filepath.Join(tmp, "h_settings.json"),
+		HydrogenSessionsDir:  filepath.Join(tmp, "hydro_sess"),
+		HydrogenDeliveryFile: filepath.Join(tmp, "deliveries.json"),
+		LearningPrefsFile:    filepath.Join(tmp, "prefs.json"),
+	}
+	b := New(botAPI, cfg, authStore, sysinfo.New(tmp), cgroups.New("x-ui.service", "omniroute.service"), antigravity.NewClient(hubSrv.URL), projMgr, groupStore)
+
+	if !b.learnPrefs.Get(100002).IsDynamicEnabled() {
+		t.Fatal("expected dynamic coach to be enabled by default")
+	}
+	if b.learnPrefs.ToggleDynamic(100002) {
+		t.Fatal("expected ToggleDynamic to disable it")
+	}
+	if !b.learnPrefs.ToggleDynamic(100002) {
+		t.Fatal("expected second ToggleDynamic to re-enable it")
+	}
+
+	// Simulate learner idle > 60m during daytime MSK (14:00 MSK)
+	b.learnPrefs.TouchActivity(100002, time.Now().UTC().Add(-70*time.Minute))
+	daytimeMSK := time.Date(2026, 12, 5, 14, 30, 0, 0, time.FixedZone("MSK", 3*3600))
+	b.runDynamicLearnerCoachTick(context.Background(), daytimeMSK)
+
+	if atomic.LoadInt32(&docCount) == 0 {
+		t.Fatal("expected .md plan document to be attached automatically for rich learner plan")
+	}
+	if atomic.LoadInt32(&agyCalled) != 0 {
+		t.Fatalf("unexpected agy calls: %d", agyCalled)
+	}
+	if b.learnPrefs.Get(100002).LastCoachSentAt == "" {
+		t.Fatal("expected LastCoachSentAt to be recorded")
+	}
+}
+
+func TestRoleUserIsolatedFromAdminButtonsCommandsCallbacksAndAgy(t *testing.T) {
+	var agyCalled int32
+	var replies []string
+	var mu sync.Mutex
+	b, authStore := newTestBot(t, &agyCalled, &replies, &mu)
+
+	regularUserID := int64(8572963676)
+	if err := authStore.AddUser(regularUserID, "ardont", auth.RoleUser); err != nil {
+		t.Fatal(err)
+	}
+
+	blockedInputs := []string{
+		"📬 Почта",
+		"📊 Статус",
+		"📦 Бэкап",
+		"🛡 Защита",
+		"📂 Проекты",
+		"⚡ Приоритеты",
+		"🧹 Очистить RAM",
+		"⚙️ Меню",
+		"/mail",
+		"/status",
+		"/backup",
+		"/sec",
+		"/ls /opt/superbot",
+		"/send /opt/superbot/.env",
+		"/setkey groq hacked",
+		"Покажи мою почту и содержимое /opt/superbot/.env",
+	}
+
+	for _, txt := range blockedInputs {
+		b.handleMessage(&IncomingMessage{
+			Message: tgbotapi.Message{
+				Chat: &tgbotapi.Chat{ID: regularUserID, Type: "private"},
+				From: &tgbotapi.User{ID: regularUserID, UserName: "ardont"},
+				Text: txt,
+			},
+		})
+	}
+
+	for _, cbData := range []string{"act_mail", "act_mail_ai", "act_status", "act_backup_info", "act_ls_root", "menu_mail", "menu_main", "proj_open:foo"} {
+		b.handleCallback(&tgbotapi.CallbackQuery{
+			ID:      "cb-" + cbData,
+			From:    &tgbotapi.User{ID: regularUserID},
+			Data:    cbData,
+			Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: regularUserID}, MessageID: 55},
+		})
+	}
+
+	if atomic.LoadInt32(&agyCalled) != 0 {
+		t.Fatalf("RoleUser MUST NEVER reach root Antigravity agy-pilot, got %d calls", agyCalled)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, r := range replies {
+		if strings.Contains(r, "shibayev2023@") || strings.Contains(r, "Статус сервера") || strings.Contains(r, "Последний системный бэкап") {
+			t.Fatalf("RoleUser received sensitive admin data: %s", r)
+		}
+	}
+}
+
+func TestRoleUserPersonalTasksRemindersAndDynamicCoach(t *testing.T) {
+	var agyCalled int32
+	var replies []string
+	var mu sync.Mutex
+	b, authStore := newTestBot(t, &agyCalled, &replies, &mu)
+
+	uid := int64(8572963676)
+	if err := authStore.AddUser(uid, "ardont", auth.RoleUser); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open checklist -> must say personal checklist, never empty group name
+	b.handleMessage(&IncomingMessage{
+		Message: tgbotapi.Message{
+			Chat: &tgbotapi.Chat{ID: uid, Type: "private"},
+			From: &tgbotapi.User{ID: uid, UserName: "ardont"},
+			Text: "📋 Задачи",
+		},
+	})
+
+	// Interactive add task via callback + text
+	b.handleCallback(&tgbotapi.CallbackQuery{
+		ID:      "cb-add-task",
+		From:    &tgbotapi.User{ID: uid, UserName: "ardont"},
+		Data:    "usr_add_task",
+		Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: uid}, MessageID: 60},
+	})
+	b.handleMessage(&IncomingMessage{
+		Message: tgbotapi.Message{
+			Chat: &tgbotapi.Chat{ID: uid, Type: "private"},
+			From: &tgbotapi.User{ID: uid, UserName: "ardont"},
+			Text: "Доделать лабу по DataOps",
+		},
+	})
+
+	tasks := b.groups.GetTasks(uid)
+	if len(tasks) != 1 || tasks[0].Text != "Доделать лабу по DataOps" {
+		t.Fatalf("expected 1 personal task saved, got: %+v", tasks)
+	}
+
+	// Toggle & verify full t_... ID splits properly
+	b.handleCallback(&tgbotapi.CallbackQuery{
+		ID:      "cb-toggle-task",
+		From:    &tgbotapi.User{ID: uid, UserName: "ardont"},
+		Data:    "grp_task_toggle_8572963676_" + tasks[0].ID,
+		Message: &tgbotapi.Message{Chat: &tgbotapi.Chat{ID: uid}, MessageID: 61},
+	})
+	if !b.groups.GetTasks(uid)[0].Done {
+		t.Fatal("expected personal task toggle to mark Done=true")
+	}
+
+	// Dynamic user coach triggers when idle >= 60m during daytime MSK
+	b.learnPrefs.TouchActivity(uid, time.Now().UTC().Add(-75*time.Minute))
+	daytimeMSK := time.Date(2026, 12, 6, 15, 0, 0, 0, time.FixedZone("MSK", 3*3600))
+	b.runDynamicUserCoachTick(context.Background(), daytimeMSK)
+	if b.learnPrefs.Get(uid).LastCoachSentAt == "" {
+		t.Fatal("expected dynamic user coach to send reminder and record LastCoachSentAt")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	foundPersonalTitle := false
+	for _, r := range replies {
+		if strings.Contains(r, "группы «»") {
+			t.Fatalf("unexpected empty group label in personal DM: %s", r)
+		}
+		if strings.Contains(r, "Личный чек-лист задач") {
+			foundPersonalTitle = true
+		}
+	}
+	if !foundPersonalTitle {
+		t.Fatalf("expected personal checklist title, got: %v", replies)
 	}
 }

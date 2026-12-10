@@ -208,27 +208,58 @@ func (b *Bot) showUserSetupCard(chatID int64, targetUserID int64) {
 	_, _ = b.api.Send(msg)
 }
 
-// showGroupRemindersList displays all active reminders for a group with delete actions.
+// showGroupRemindersList displays active reminders for a group or private user chat.
 func (b *Bot) showGroupRemindersList(chatID int64, targetGroupID int64) {
 	g := b.groups.GetGroup(targetGroupID)
-	if g == nil || len(g.Reminders) == 0 {
-		b.sendText(chatID, fmt.Sprintf("⏰ В группе «%s» пока нет активных напоминаний.\nЧтобы добавить: <code>/remind ЧЧ:ММ текст</code>", html.EscapeString(g.Title)))
-		return
-	}
+	isPersonal := targetGroupID > 0
 
 	var rows [][]tgbotapi.InlineKeyboardButton
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("⏰ <b>Напоминания группы «%s» (%d):</b>\n\n", html.EscapeString(g.Title), len(g.Reminders)))
 
-	for _, r := range g.Reminders {
-		sb.WriteString(fmt.Sprintf("• <b>%s МСК</b> — %s\n", r.TimeMSK, html.EscapeString(r.Text)))
-		btnDel := tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("❌ Удалить [%s]", r.TimeMSK), fmt.Sprintf("grp_delrem_%d_%s", targetGroupID, r.ID))
-		rows = append(rows, []tgbotapi.InlineKeyboardButton{btnDel})
+	if g == nil || len(g.Reminders) == 0 {
+		if isPersonal {
+			sb.WriteString("⏰ <b>Мои напоминания</b>\n\n<i>У вас пока нет активных напоминаний.</i>\nНажмите «➕ Добавить напоминание» или отправьте:\n<code>/remind ЧЧ:ММ текст</code>")
+		} else {
+			title := ""
+			if g != nil {
+				title = g.Title
+			}
+			sb.WriteString(fmt.Sprintf("⏰ В группе «%s» пока нет активных напоминаний.\nЧтобы добавить: <code>/remind ЧЧ:ММ текст</code>", html.EscapeString(title)))
+		}
+	} else {
+		if isPersonal {
+			sb.WriteString(fmt.Sprintf("⏰ <b>Мои напоминания (%d):</b>\n\n", len(g.Reminders)))
+		} else {
+			sb.WriteString(fmt.Sprintf("⏰ <b>Напоминания группы «%s» (%d):</b>\n\n", html.EscapeString(g.Title), len(g.Reminders)))
+		}
+		for _, r := range g.Reminders {
+			sb.WriteString(fmt.Sprintf("• <b>%s МСК</b> — %s\n", r.TimeMSK, html.EscapeString(r.Text)))
+			btnDel := tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("❌ Удалить [%s]", r.TimeMSK), fmt.Sprintf("grp_delrem_%d_%s", targetGroupID, r.ID))
+			rows = append(rows, []tgbotapi.InlineKeyboardButton{btnDel})
+		}
+	}
+
+	if isPersonal {
+		rows = append(rows, []tgbotapi.InlineKeyboardButton{
+			tgbotapi.NewInlineKeyboardButtonData("➕ Добавить напоминание", "usr_add_rem"),
+			tgbotapi.NewInlineKeyboardButtonData("📋 Задачи", fmt.Sprintf("grp_todo_%d", targetGroupID)),
+		})
+		if b.learnPrefs != nil {
+			dynLabel := "⚡ Динамический коуч: 🔕 Выкл"
+			if b.learnPrefs.Get(targetGroupID).IsDynamicEnabled() {
+				dynLabel = "⚡ Динамический коуч: 🔔 Вкл"
+			}
+			rows = append(rows, []tgbotapi.InlineKeyboardButton{
+				tgbotapi.NewInlineKeyboardButtonData(dynLabel, "usr_dyn_toggle"),
+			})
+		}
 	}
 
 	msg := tgbotapi.NewMessage(chatID, sb.String())
 	msg.ParseMode = "HTML"
-	msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(rows...)
+	if len(rows) > 0 {
+		msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(rows...)
+	}
 	_, _ = b.api.Send(msg)
 }
 
@@ -355,12 +386,13 @@ func (b *Bot) handleGroupAndUserCallbacks(cb *tgbotapi.CallbackQuery) bool {
 
 	// 6. Group Delete Reminder: grp_delrem_{chatID}_{remID}
 	if strings.HasPrefix(data, "grp_delrem_") {
-		parts := strings.Split(data, "_")
-		if len(parts) >= 4 {
-			grpID, _ := strconv.ParseInt(parts[2], 10, 64)
-			remID := parts[3]
+		parts := strings.SplitN(strings.TrimPrefix(data, "grp_delrem_"), "_", 2)
+		if len(parts) == 2 {
+			grpID, _ := strconv.ParseInt(parts[0], 10, 64)
+			remID := parts[1]
 			_ = b.groups.DeleteReminder(grpID, remID)
-			b.sendText(cb.Message.Chat.ID, fmt.Sprintf("✅ Напоминание <code>%s</code> удалено из группы <code>%d</code>.", remID, grpID))
+			b.sendText(cb.Message.Chat.ID, "✅ Напоминание удалено.")
+			b.showGroupRemindersList(cb.Message.Chat.ID, grpID)
 			return true
 		}
 	}
@@ -391,10 +423,10 @@ func (b *Bot) handleGroupAndUserCallbacks(cb *tgbotapi.CallbackQuery) bool {
 
 	// 10. Toggle Task: grp_task_toggle_{chatID}_{taskID}
 	if strings.HasPrefix(data, "grp_task_toggle_") {
-		parts := strings.Split(data, "_")
-		if len(parts) >= 5 {
-			grpID, _ := strconv.ParseInt(parts[3], 10, 64)
-			taskID := parts[4]
+		parts := strings.SplitN(strings.TrimPrefix(data, "grp_task_toggle_"), "_", 2)
+		if len(parts) == 2 {
+			grpID, _ := strconv.ParseInt(parts[0], 10, 64)
+			taskID := parts[1]
 			_, _ = b.groups.ToggleTask(grpID, taskID)
 			b.showGroupChecklist(cb.Message.Chat.ID, cb.Message.MessageID, grpID)
 			return true
@@ -403,10 +435,10 @@ func (b *Bot) handleGroupAndUserCallbacks(cb *tgbotapi.CallbackQuery) bool {
 
 	// 11. Delete Task: grp_task_del_{chatID}_{taskID}
 	if strings.HasPrefix(data, "grp_task_del_") {
-		parts := strings.Split(data, "_")
-		if len(parts) >= 5 {
-			grpID, _ := strconv.ParseInt(parts[3], 10, 64)
-			taskID := parts[4]
+		parts := strings.SplitN(strings.TrimPrefix(data, "grp_task_del_"), "_", 2)
+		if len(parts) == 2 {
+			grpID, _ := strconv.ParseInt(parts[0], 10, 64)
+			taskID := parts[1]
 			_ = b.groups.DeleteTask(grpID, taskID)
 			b.showGroupChecklist(cb.Message.Chat.ID, cb.Message.MessageID, grpID)
 			return true
@@ -441,9 +473,14 @@ func (b *Bot) handleGroupAndUserCallbacks(cb *tgbotapi.CallbackQuery) bool {
 	return false
 }
 
-// showGroupChecklist displays an interactive checklist for the group with toggle/delete buttons.
+// showGroupChecklist displays an interactive checklist for a group or personal chat with toggle/delete buttons.
 func (b *Bot) showGroupChecklist(chatID int64, editMsgID int, targetGroupID int64) {
-	g := b.groups.GetOrCreateGroup(targetGroupID, "")
+	isPersonal := targetGroupID > 0
+	defaultTitle := ""
+	if isPersonal {
+		defaultTitle = "Личный чат"
+	}
+	g := b.groups.GetOrCreateGroup(targetGroupID, defaultTitle)
 	tasks := b.groups.GetTasks(targetGroupID)
 
 	total := len(tasks)
@@ -455,13 +492,21 @@ func (b *Bot) showGroupChecklist(chatID int64, editMsgID int, targetGroupID int6
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("📋 <b>Чек-лист задач группы «%s»</b>\n", html.EscapeString(g.Title)))
+	if isPersonal {
+		sb.WriteString("📋 <b>Личный чек-лист задач</b>\n")
+	} else {
+		sb.WriteString(fmt.Sprintf("📋 <b>Чек-лист задач группы «%s»</b>\n", html.EscapeString(g.Title)))
+	}
 	sb.WriteString(fmt.Sprintf("📊 Прогресс: <b>%d из %d</b> выполнено\n\n", doneCount, total))
 
 	var rows [][]tgbotapi.InlineKeyboardButton
 
 	if total == 0 {
-		sb.WriteString("<i>В группе пока нет задач. Добавьте первую задачу командой:</i>\n<code>/addtask &lt;текст задачи&gt;</code>\n")
+		if isPersonal {
+			sb.WriteString("<i>У вас пока нет задач. Нажмите «➕ Добавить задачу» или напишите:</i>\n<code>/addtask &lt;текст задачи&gt;</code>\n")
+		} else {
+			sb.WriteString("<i>В группе пока нет задач. Добавьте первую задачу командой:</i>\n<code>/addtask &lt;текст задачи&gt;</code>\n")
+		}
 	} else {
 		for i, t := range tasks {
 			statusIcon := "⬜"
@@ -469,7 +514,7 @@ func (b *Bot) showGroupChecklist(chatID int64, editMsgID int, targetGroupID int6
 				statusIcon = "✅"
 			}
 			authorInfo := ""
-			if t.AddedBy != "" {
+			if !isPersonal && t.AddedBy != "" {
 				authorInfo = fmt.Sprintf(" <i>(от %s)</i>", html.EscapeString(t.AddedBy))
 			}
 			sb.WriteString(fmt.Sprintf("%s <b>%d.</b> %s%s\n", statusIcon, i+1, html.EscapeString(t.Text), authorInfo))
@@ -480,12 +525,18 @@ func (b *Bot) showGroupChecklist(chatID int64, editMsgID int, targetGroupID int6
 		}
 	}
 
-	btnHint := tgbotapi.NewInlineKeyboardButtonData("➕ Добавить задачу", fmt.Sprintf("grp_addtask_hint_%d", targetGroupID))
+	addCb := fmt.Sprintf("grp_addtask_hint_%d", targetGroupID)
+	if isPersonal {
+		addCb = "usr_add_task"
+	}
+	btnHint := tgbotapi.NewInlineKeyboardButtonData("➕ Добавить задачу", addCb)
 	btnRems := tgbotapi.NewInlineKeyboardButtonData("⏰ Напоминания", fmt.Sprintf("grp_rems_%d", targetGroupID))
-	btnCheckin := tgbotapi.NewInlineKeyboardButtonData("🎯 Синхронизация / Чек-ин", fmt.Sprintf("grp_checkin_%d", targetGroupID))
-
 	rows = append(rows, []tgbotapi.InlineKeyboardButton{btnHint, btnRems})
-	rows = append(rows, []tgbotapi.InlineKeyboardButton{btnCheckin})
+
+	if !isPersonal {
+		btnCheckin := tgbotapi.NewInlineKeyboardButtonData("🎯 Синхронизация / Чек-ин", fmt.Sprintf("grp_checkin_%d", targetGroupID))
+		rows = append(rows, []tgbotapi.InlineKeyboardButton{btnCheckin})
+	}
 
 	markup := tgbotapi.NewInlineKeyboardMarkup(rows...)
 
@@ -500,6 +551,68 @@ func (b *Bot) showGroupChecklist(chatID int64, editMsgID int, targetGroupID int6
 		msg.ReplyMarkup = markup
 		_, _ = b.api.Send(msg)
 	}
+}
+
+// handlePersonalTodoAndReminderCallback handles checklist & reminder callbacks safely for ordinary RoleUser in their own DM.
+func (b *Bot) handlePersonalTodoAndReminderCallback(cb *tgbotapi.CallbackQuery) bool {
+	data := cb.Data
+	chatID := cb.Message.Chat.ID
+	userID := cb.From.ID
+	if chatID <= 0 || chatID != userID {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(data, "grp_rems_"):
+		grpID, _ := strconv.ParseInt(strings.TrimPrefix(data, "grp_rems_"), 10, 64)
+		if grpID == userID {
+			b.showGroupRemindersList(chatID, grpID)
+			return true
+		}
+	case strings.HasPrefix(data, "grp_delrem_"):
+		parts := strings.SplitN(strings.TrimPrefix(data, "grp_delrem_"), "_", 2)
+		if len(parts) == 2 {
+			grpID, _ := strconv.ParseInt(parts[0], 10, 64)
+			if grpID == userID {
+				_ = b.groups.DeleteReminder(grpID, parts[1])
+				b.sendText(chatID, "✅ Напоминание удалено.")
+				b.showGroupRemindersList(chatID, grpID)
+				return true
+			}
+		}
+	case strings.HasPrefix(data, "grp_todo_"):
+		grpID, _ := strconv.ParseInt(strings.TrimPrefix(data, "grp_todo_"), 10, 64)
+		if grpID == userID {
+			b.showGroupChecklist(chatID, 0, grpID)
+			return true
+		}
+	case strings.HasPrefix(data, "grp_task_toggle_"):
+		parts := strings.SplitN(strings.TrimPrefix(data, "grp_task_toggle_"), "_", 2)
+		if len(parts) == 2 {
+			grpID, _ := strconv.ParseInt(parts[0], 10, 64)
+			if grpID == userID {
+				_, _ = b.groups.ToggleTask(grpID, parts[1])
+				b.showGroupChecklist(chatID, cb.Message.MessageID, grpID)
+				return true
+			}
+		}
+	case strings.HasPrefix(data, "grp_task_del_"):
+		parts := strings.SplitN(strings.TrimPrefix(data, "grp_task_del_"), "_", 2)
+		if len(parts) == 2 {
+			grpID, _ := strconv.ParseInt(parts[0], 10, 64)
+			if grpID == userID {
+				_ = b.groups.DeleteTask(grpID, parts[1])
+				b.showGroupChecklist(chatID, cb.Message.MessageID, grpID)
+				return true
+			}
+		}
+	case strings.HasPrefix(data, "grp_addtask_hint_"):
+		grpID, _ := strconv.ParseInt(strings.TrimPrefix(data, "grp_addtask_hint_"), 10, 64)
+		if grpID == userID {
+			b.promptUserInput(chatID, userID, "addtask", "📝 Напишите текст новой задачи одним сообщением:")
+			return true
+		}
+	}
+	return false
 }
 
 // pinMessage pins a Telegram message in a group.

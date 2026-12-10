@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -122,6 +123,10 @@ func (b *Bot) handleLearningSessionMessage(msg *IncomingMessage, isAdmin bool) {
 	if b.hubCli == nil || !b.hubCli.Enabled() {
 		b.sendText(chatID, "⏳ <b>Учебный модуль Learning Hub сейчас не подключён.</b>\nОбратитесь к администратору.")
 		return
+	}
+
+	if b.learnPrefs != nil && userID != b.cfg.TelegramAdminID {
+		b.learnPrefs.TouchActivity(userID, time.Now().UTC())
 	}
 
 	if msg.Voice != nil || msg.Audio != nil {
@@ -265,12 +270,20 @@ func (b *Bot) handleLearnerCallback(cb *tgbotapi.CallbackQuery, answerCb func(st
 
 	answerCb("", false)
 
+	if b.learnPrefs != nil && userID != b.cfg.TelegramAdminID {
+		b.learnPrefs.TouchActivity(userID, time.Now().UTC())
+	}
+
 	switch {
 	case data == "learn_main":
 		b.setLearnerInput(userID, nil)
 		b.sendLearnerKeyboard(chatID, b.auth.IsAdmin(userID), "🎓 <b>Учебный режим Learning Hub</b>\nВыберите раздел в меню или напишите вопрос.")
 	case data == "learn_today":
 		b.showLearnerToday(chatID, ghLogin, msgID)
+	case data == "learn_today_md":
+		b.sendLearnerPlanMarkdown(chatID, ghLogin)
+	case data == "learn_roadmap_md":
+		b.sendLearnerPlanMarkdown(chatID, ghLogin)
 	case data == "learn_tasks":
 		b.showLearnerTasksMenu(chatID, ghLogin, msgID)
 	case data == "learn_ai":
@@ -357,6 +370,16 @@ func (b *Bot) handleLearnerCallback(cb *tgbotapi.CallbackQuery, answerCb func(st
 				stateStr = "включён (21:00 МСК)"
 			}
 			b.sendText(chatID, fmt.Sprintf("🌙 Вечерний check-in: <b>%s</b>.", stateStr))
+		}
+	case data == "learn_pref_dynamic":
+		if b.learnPrefs != nil {
+			on := b.learnPrefs.ToggleDynamic(userID)
+			b.showLearnerSettingsMenu(chatID, userID, msgID)
+			stateStr := "выключен"
+			if on {
+				stateStr = "включён (09:00–22:00 МСК по активности)"
+			}
+			b.sendText(chatID, fmt.Sprintf("⚡ Динамический ментор: <b>%s</b>.", stateStr))
 		}
 	case data == "learn_send_morning":
 		b.showLearnerToday(chatID, ghLogin, 0)
@@ -682,11 +705,200 @@ func (b *Bot) showLearnerToday(chatID int64, ghLogin string, msgID int) {
 			tgbotapi.NewInlineKeyboardButtonData("🗓 Расписание", "learn_schedule"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("📄 План в .md", "learn_today_md"),
 			tgbotapi.NewInlineKeyboardButtonData("🔁 Что повторить", "learn_rank"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("🏠 Главное меню", "learn_main"),
 		),
 	)
 	b.editOrSendHTML(chatID, msgID, sb.String(), markup)
+
+	if msgID == 0 && v.hasRichDetails() {
+		dateTag := time.Now().In(time.FixedZone("MSK", 3*3600)).Format("2006-01-02")
+		_ = b.sendLearnerMarkdownDoc(chatID, fmt.Sprintf("plan_%s_%s.md", sanitizeFileSlug(ghLogin), dateTag),
+			"📄 Подробный план на день и материалы — удобно читать с телефона без входа в дашборд.",
+			buildDailyPlanMarkdown(v))
+	}
+}
+
+func (v *hubContextView) hasRichDetails() bool {
+	if v == nil {
+		return false
+	}
+	return len(v.Assignments) > 2 || len(v.Plans) > 0 || len(v.Progress) > 2 ||
+		len(v.Sessions) > 2 || len(v.Proposals) > 0 || len(v.Reports) > 0
+}
+
+func (b *Bot) sendLearnerPlanMarkdown(chatID int64, ghLogin string) {
+	v, err := b.fetchContextView(ghLogin)
+	if err != nil {
+		b.sendText(chatID, fmt.Sprintf("⚠️ Не удалось выгрузить план: %s", html.EscapeString(err.Error())))
+		return
+	}
+	dateTag := time.Now().In(time.FixedZone("MSK", 3*3600)).Format("2006-01-02")
+	if err := b.sendLearnerMarkdownDoc(chatID, fmt.Sprintf("plan_%s_%s.md", sanitizeFileSlug(ghLogin), dateTag),
+		"📄 Актуальный план, задания и прогресс из DS Learning Hub.",
+		buildDailyPlanMarkdown(v)); err != nil {
+		b.sendText(chatID, fmt.Sprintf("⚠️ Не удалось отправить .md файл: %s", html.EscapeString(err.Error())))
+	}
+}
+
+func (b *Bot) sendLearnerMarkdownDoc(chatID int64, fileName, caption, mdContent string) error {
+	if strings.TrimSpace(mdContent) == "" {
+		return nil
+	}
+	if !strings.HasSuffix(strings.ToLower(fileName), ".md") {
+		fileName += ".md"
+	}
+	tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("hub_%d_%s", chatID, filepath.Base(fileName)))
+	if err := os.WriteFile(tmpPath, []byte(mdContent), 0600); err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmpPath) }()
+	doc := tgbotapi.NewDocument(chatID, tgbotapi.FilePath(tmpPath))
+	if caption != "" {
+		doc.Caption = caption
+	}
+	_, err := b.api.Send(doc)
+	return err
+}
+
+func sanitizeFileSlug(s string) string {
+	var out strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			out.WriteRune(r)
+		}
+	}
+	if out.Len() == 0 {
+		return "learner"
+	}
+	return out.String()
+}
+
+func buildDailyPlanMarkdown(v *hubContextView) string {
+	if v == nil {
+		return ""
+	}
+	nowMSK := time.Now().In(time.FixedZone("MSK", 3*3600))
+	var md strings.Builder
+	md.WriteString(fmt.Sprintf("# План обучения и материалы — %s (%s)\n\n", v.Participant, nowMSK.Format("02.01.2006")))
+
+	if len(v.Goals) > 0 {
+		md.WriteString("## Цели\n")
+		for _, g := range v.Goals {
+			md.WriteString("- " + g + "\n")
+		}
+		md.WriteString("\n")
+	} else if v.Onboarding != nil && v.Onboarding.Goals != "" {
+		md.WriteString("## Цели (Onboarding)\n- " + v.Onboarding.Goals + "\n\n")
+	}
+
+	if len(v.Priorities) > 0 {
+		md.WriteString("## Приоритеты\n")
+		for _, p := range v.Priorities {
+			md.WriteString("- " + p + "\n")
+		}
+		md.WriteString("\n")
+	}
+
+	if len(v.Plans) > 0 {
+		md.WriteString("## Учебный план на день и спринт\n")
+		for _, pl := range v.Plans {
+			md.WriteString(fmt.Sprintf("### %s (%s)\n", pl.Title, pl.Horizon))
+			if len(pl.Items) == 0 {
+				md.WriteString("- Детальные шаги пока не разбиты\n")
+			}
+			for _, it := range pl.Items {
+				if it.Hours > 0 {
+					md.WriteString(fmt.Sprintf("- %s (%.1f ч)\n", it.Title, it.Hours))
+				} else {
+					md.WriteString("- " + it.Title + "\n")
+				}
+			}
+			md.WriteString("\n")
+		}
+	}
+
+	md.WriteString(fmt.Sprintf("## Открытые задания (%d)\n", len(v.Assignments)))
+	if len(v.Assignments) == 0 {
+		md.WriteString("- Открытых заданий пока нет. Нажмите в боте **«📖 Продолжить обучение»** или **«🚀 Начать Onboarding»**.\n\n")
+	} else {
+		for _, a := range v.Assignments {
+			def := ""
+			if a.DefenseRequired {
+				def = " (требуется защита)"
+			}
+			skills := ""
+			if len(a.Skills) > 0 {
+				skills = " | Компетенции: " + strings.Join(a.Skills, ", ")
+			}
+			md.WriteString(fmt.Sprintf("- **#%d %s** — `%s`%s%s\n", a.Issue, a.Title, a.Status, def, skills))
+		}
+		md.WriteString("\n")
+	}
+
+	if len(v.Sessions) > 0 {
+		md.WriteString("## Ближайшие встречи\n")
+		for _, s := range v.Sessions {
+			md.WriteString(fmt.Sprintf("- %s — `%s`\n", s.Title, s.Start))
+		}
+		md.WriteString("\n")
+	}
+
+	if len(v.Proposals) > 0 {
+		md.WriteString("## Ожидают согласования\n")
+		for _, pr := range v.Proposals {
+			md.WriteString(fmt.Sprintf("- **%s**: %s\n", pr.Title, pr.Digest))
+		}
+		md.WriteString("\n")
+	}
+
+	if len(v.Progress) > 0 {
+		md.WriteString(fmt.Sprintf("## Прогресс и материалы (%d)\n", len(v.Progress)))
+		for _, pr := range v.Progress {
+			title := pr.Title
+			if title == "" {
+				title = pr.TopicID
+			}
+			status := pr.Status
+			if status == "" {
+				status = "done"
+			}
+			line := fmt.Sprintf("- **%s** [`%s`]", title, status)
+			if pr.Source != "" {
+				line += " — " + pr.Source
+			}
+			if pr.URL != "" {
+				line += fmt.Sprintf(" (%s)", pr.URL)
+			}
+			md.WriteString(line + "\n")
+		}
+		md.WriteString("\n")
+	}
+
+	if len(v.Skills) > 0 {
+		md.WriteString("## Подтверждённые компетенции (L0–L5)\n")
+		for _, sk := range v.Skills {
+			md.WriteString(fmt.Sprintf("- `%s`: **L%d/5**\n", sk.CompetencyID, sk.Level))
+		}
+		md.WriteString("\n")
+	}
+
+	if len(v.Reports) > 0 {
+		md.WriteString("## Отчёты и разборы\n")
+		for _, rep := range v.Reports {
+			score := "без оценки"
+			if rep.Score != nil {
+				score = fmt.Sprintf("%.1f/10", *rep.Score)
+			}
+			md.WriteString(fmt.Sprintf("- `%s` (%s): %s\n", rep.ID, score, rep.Summary))
+		}
+		md.WriteString("\n")
+	}
+
+	return md.String()
 }
 
 func (b *Bot) showLearnerTasksMenu(chatID int64, ghLogin string, msgID int) {
@@ -840,11 +1052,20 @@ func (b *Bot) showLearnerProgressMenu(chatID int64, ghLogin string, msgID int) {
 			tgbotapi.NewInlineKeyboardButtonData("🔁 Повторение", "learn_rank"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("📄 Roadmap (.md)", "learn_roadmap_md"),
 			tgbotapi.NewInlineKeyboardButtonData("🌐 Граф в дашборде", "learn_dashboard"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("🏠 Главное меню", "learn_main"),
 		),
 	}
 	b.editOrSendHTML(chatID, msgID, sb.String(), tgbotapi.NewInlineKeyboardMarkup(rows...))
+	if msgID == 0 && v.hasRichDetails() {
+		dateTag := time.Now().In(time.FixedZone("MSK", 3*3600)).Format("2006-01-02")
+		_ = b.sendLearnerMarkdownDoc(chatID, fmt.Sprintf("roadmap_%s_%s.md", sanitizeFileSlug(ghLogin), dateTag),
+			"📄 Полный Roadmap и материалы в Markdown — удобно читать и сохранять.",
+			buildDailyPlanMarkdown(v))
+	}
 }
 
 func (b *Bot) showLearnerMaterialsMenu(chatID int64, msgID int) {
@@ -958,7 +1179,15 @@ func (b *Bot) showLearnerSettingsMenu(chatID, userID int64, msgID int) {
 	if pref.EveningCheckin {
 		eIcon = "🔔 Вкл (21:00 МСК)"
 	}
-	text := fmt.Sprintf("⚙️ <b>Персональные настройки уведомлений</b>\n\n• 🌅 Утренний план: <b>%s</b>\n• 🌙 Вечерний check-in: <b>%s</b>", mIcon, eIcon)
+	dIcon := "🔕 Выкл"
+	if pref.IsDynamicEnabled() {
+		dIcon = "🔔 Вкл (по активности)"
+	}
+	text := fmt.Sprintf("⚙️ <b>Персональные настройки уведомлений</b>\n\n"+
+		"• 🌅 Утренний план: <b>%s</b>\n"+
+		"• 🌙 Вечерний check-in: <b>%s</b>\n"+
+		"• ⚡ Динамический ментор: <b>%s</b>",
+		mIcon, eIcon, dIcon)
 	markup := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("🌅 Утренний план: "+mIcon, "learn_pref_morning"),
@@ -967,10 +1196,14 @@ func (b *Bot) showLearnerSettingsMenu(chatID, userID int64, msgID int) {
 			tgbotapi.NewInlineKeyboardButtonData("🌙 Вечерний check-in: "+eIcon, "learn_pref_evening"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("▶️ План сейчас", "learn_send_morning"),
-			tgbotapi.NewInlineKeyboardButtonData("▶️ Check-in сейчас", "learn_send_evening"),
+			tgbotapi.NewInlineKeyboardButtonData("⚡ Динамический ментор: "+dIcon, "learn_pref_dynamic"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("▶️ План сейчас", "learn_send_morning"),
+			tgbotapi.NewInlineKeyboardButtonData("📄 План (.md)", "learn_today_md"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("▶️ Check-in сейчас", "learn_send_evening"),
 			tgbotapi.NewInlineKeyboardButtonData("🏠 Главное меню", "learn_main"),
 		),
 	)
@@ -1071,6 +1304,19 @@ func (b *Bot) showSingleOriginalReport(chatID int64, ghLogin, reportID string) {
 		html.EscapeString(resp.Provenance.Kind), html.EscapeString(resp.Provenance.Commit),
 		html.EscapeString(doc.Summary))
 	b.sendHTMLChunked(chatID, text, nil, 0)
+	if len([]rune(doc.Summary)) > 900 {
+		mdDoc := fmt.Sprintf("# Отчёт ChatGPT (%s)\n\n- **Модель:** %s (%s)\n- **Решение:** %s\n- **Оценка:** %s\n- **Происхождение:** %s (`%s`)\n\n## Заключение\n\n%s\n",
+			resp.ID, doc.Model, doc.Reasoning, doc.Decision, scoreStr, resp.Provenance.Kind, resp.Provenance.Commit, doc.Summary)
+		_ = b.sendLearnerMarkdownDoc(chatID, fmt.Sprintf("report_%s.md", sanitizeFileSlug(resp.ID[:minInt(12, len(resp.ID))])),
+			"📄 Полный отчёт в Markdown — удобно читать и сохранить.", mdDoc)
+	}
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func (b *Bot) showLearnerQuizPrompt(chatID, userID int64, ghLogin string) {
@@ -1397,6 +1643,11 @@ func (b *Bot) handleLearnerHydrogen(chatID, userID int64, ghLogin, prompt string
 
 	formatted := formatter.ConvertMarkdownToTelegramHTML(res.Reply)
 	b.sendHTMLChunked(chatID, formatted.HTMLText, nil, replyToMsgID)
+	if len([]rune(res.Reply)) > 1100 {
+		dateTag := time.Now().In(time.FixedZone("MSK", 3*3600)).Format("20060102_1504")
+		_ = b.sendLearnerMarkdownDoc(chatID, fmt.Sprintf("material_%s_%s.md", sanitizeFileSlug(ghLogin), dateTag),
+			"📄 Подробный материал в .md — удобно читать с телефона и сохранить.", res.Reply)
+	}
 
 	for _, act := range res.PendingActions {
 		nonce := b.registerPendingAction(userID, ghLogin, act)
@@ -1530,17 +1781,33 @@ func (b *Bot) sendLearnerSearch(chatID int64, ghLogin, query string) {
 		return
 	}
 	var sb strings.Builder
+	var md strings.Builder
 	sb.WriteString(fmt.Sprintf("🔍 <b>Результаты по «%s» (%d):</b>\n\n", html.EscapeString(query), len(data.Results)))
+	md.WriteString(fmt.Sprintf("# Материалы по запросу «%s» (%d)\n\n", query, len(data.Results)))
 	for i, r := range data.Results {
-		if i >= 6 {
-			break
+		md.WriteString(fmt.Sprintf("## %d. %s (`%s` · %s)\n", i+1, r.Title, r.ID, r.Kind))
+		if r.URL != "" {
+			md.WriteString(fmt.Sprintf("- **Ссылка:** %s\n", r.URL))
 		}
-		sb.WriteString(fmt.Sprintf("• <b>%s</b> [<code>%s</code>]\n", html.EscapeString(r.Title), html.EscapeString(r.ID)))
 		if r.Excerpt != "" {
-			sb.WriteString("  " + html.EscapeString(truncateRunes(strings.ReplaceAll(r.Excerpt, "\n", " "), 140)) + "\n")
+			md.WriteString("\n" + strings.TrimSpace(r.Excerpt) + "\n")
+		}
+		md.WriteString("\n")
+		if i < 6 {
+			sb.WriteString(fmt.Sprintf("• <b>%s</b> [<code>%s</code>]\n", html.EscapeString(r.Title), html.EscapeString(r.ID)))
+			if r.Excerpt != "" {
+				sb.WriteString("  " + html.EscapeString(truncateRunes(strings.ReplaceAll(r.Excerpt, "\n", " "), 140)) + "\n")
+			}
 		}
 	}
+	if len(data.Results) > 6 {
+		sb.WriteString(fmt.Sprintf("\n<i>…и ещё %d материалов в прикреплённом .md файле ниже.</i>\n", len(data.Results)-6))
+	}
 	b.sendText(chatID, sb.String())
+	if len(data.Results) > 3 || len([]rune(md.String())) > 900 {
+		_ = b.sendLearnerMarkdownDoc(chatID, fmt.Sprintf("materials_%s.md", sanitizeFileSlug(ghLogin)),
+			"📚 Полная подборка материалов в .md — удобно читать с телефона.", md.String())
+	}
 }
 
 func truncateRunes(s string, max int) string {

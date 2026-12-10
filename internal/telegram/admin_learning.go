@@ -1,11 +1,13 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"html"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -590,10 +592,11 @@ func (b *Bot) startLearningWorkers(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			nowMSK := time.Now().In(mskLoc)
+			b.runDynamicUserCoachTick(ctx, nowMSK)
 			if b.hubCli == nil || !b.hubCli.Enabled() {
 				continue
 			}
-			nowMSK := time.Now().In(mskLoc)
 			day := nowMSK.Format("2006-01-02")
 
 			if b.learnPrefs != nil {
@@ -611,6 +614,7 @@ func (b *Bot) startLearningWorkers(ctx context.Context) {
 						b.sendText(u.ID, "🌙 <b>Вечерний check-in:</b>\nКак прошёл учебный день? Напишите пару слов Hydrogen — подведём итог и скорректируем завтрашний план.")
 					}
 				}
+				b.runDynamicLearnerCoachTick(ctx, nowMSK)
 			}
 
 			if b.hubAdmin != nil && b.hubAdmin.Enabled() && b.cfg.GitHubStudyToken != "" && time.Since(lastReportCheck) >= 5*time.Minute {
@@ -736,4 +740,320 @@ func (b *Bot) checkIncomingReportsForAdmin(ctx context.Context) {
 		m.ReplyMarkup = markup
 		_, _ = b.api.Send(m)
 	}
+}
+
+var thinkTagRe = regexp.MustCompile(`(?is)<think>.*?</think>`)
+
+func (b *Bot) runDynamicLearnerCoachTick(ctx context.Context, nowMSK time.Time) {
+	if b.learnPrefs == nil || b.hubCli == nil || !b.hubCli.Enabled() {
+		return
+	}
+	if nowMSK.Hour() < 9 || nowMSK.Hour() > 22 {
+		return
+	}
+	nowUTC := time.Now().UTC()
+	for _, u := range b.auth.ListUsers() {
+		if u.GitHubLogin == "" || u.ID == b.cfg.TelegramAdminID {
+			continue
+		}
+		pref := b.learnPrefs.Get(u.ID)
+		if !pref.IsDynamicEnabled() {
+			continue
+		}
+		if pref.MorningPlan && nowMSK.Hour() == 9 && nowMSK.Minute() < 25 {
+			continue
+		}
+		if pref.EveningCheckin && nowMSK.Hour() == 21 && nowMSK.Minute() < 25 {
+			continue
+		}
+
+		lastAct := learninghub.ParsePrefTime(pref.LastActivityAt)
+		if lastAct.IsZero() {
+			lastAct = u.CreatedAt
+		}
+		sinceAct := 120 * time.Minute
+		if !lastAct.IsZero() {
+			sinceAct = nowUTC.Sub(lastAct)
+		}
+		// Never interrupt while learner is actively chatting in the bot
+		if sinceAct < 45*time.Minute {
+			continue
+		}
+
+		minCoachInterval := 90 * time.Minute
+		if sinceAct >= 6*time.Hour {
+			minCoachInterval = 4 * time.Hour
+		}
+		lastCoach := learninghub.ParsePrefTime(pref.LastCoachSentAt)
+		if !lastCoach.IsZero() && nowUTC.Sub(lastCoach) < minCoachInterval {
+			continue
+		}
+
+		v, err := b.fetchContextView(u.GitHubLogin)
+		if err != nil {
+			continue
+		}
+
+		focus := pickNextLearnerFocus(pref.LastCoachFocus, v)
+		msgText := b.generateDynamicLearnerCoachText(ctx, u.GitHubLogin, v, focus, int(sinceAct.Minutes()))
+		var btnRow []tgbotapi.InlineKeyboardButton
+		if v.Onboarding == nil {
+			btnRow = []tgbotapi.InlineKeyboardButton{
+				tgbotapi.NewInlineKeyboardButtonData("🚀 Начать Onboarding", "learn_onboarding"),
+				tgbotapi.NewInlineKeyboardButtonData("📖 Продолжить", "learn_continue"),
+			}
+		} else {
+			btnRow = []tgbotapi.InlineKeyboardButton{
+				tgbotapi.NewInlineKeyboardButtonData("📖 Продолжить обучение", "learn_continue"),
+				tgbotapi.NewInlineKeyboardButtonData("📄 План (.md)", "learn_today_md"),
+			}
+		}
+		markup := tgbotapi.NewInlineKeyboardMarkup(btnRow)
+		b.editOrSendHTML(u.ID, 0, msgText, markup)
+
+		if v.hasRichDetails() {
+			dateTag := nowMSK.Format("2006-01-02")
+			_ = b.sendLearnerMarkdownDoc(u.ID, fmt.Sprintf("plan_%s_%s.md", sanitizeFileSlug(u.GitHubLogin), dateTag),
+				"📄 Подробный план и материалы на сегодня в .md.", buildDailyPlanMarkdown(v))
+		}
+		b.learnPrefs.MarkDynamicCoachSent(u.ID, focus, nowUTC)
+	}
+}
+
+func pickNextLearnerFocus(lastFocus string, v *hubContextView) string {
+	if v == nil || v.Onboarding == nil {
+		return "onboarding"
+	}
+	order := []string{"tasks", "learning_question", "roadmap"}
+	if len(v.Assignments) == 0 && len(v.Plans) == 0 {
+		order = []string{"plan", "learning_question"}
+	}
+	for i, k := range order {
+		if k == lastFocus {
+			return order[(i+1)%len(order)]
+		}
+	}
+	return order[0]
+}
+
+func (b *Bot) generateDynamicLearnerCoachText(ctx context.Context, ghLogin string, v *hubContextView, focus string, idleMins int) string {
+	if strings.TrimSpace(b.cfg.GroqAPIKey) != "" {
+		if out := b.callGroqLearnerCoach(ctx, ghLogin, v, focus, idleMins); out != "" {
+			return out
+		}
+	}
+	switch focus {
+	case "onboarding":
+		return fmt.Sprintf("☀️ <b>Напоминание (%s)</b>\n\nПрофиль в DS Learning Hub ещё не настроен — без этого у нас нет твоего личного Roadmap и плана на день.\n\nНажми <b>«🚀 Начать Onboarding»</b> (займёт 2 минуты): расскажи про цели, опыт и свободные часы, и я сразу соберу индивидуальный маршрут!", html.EscapeString(ghLogin))
+	case "plan":
+		return "🧭 <b>Пора сдвинуть обучение с мёртвой точки!</b>\n\nOnboarding уже есть, но персональный план и задания ещё не запущены. Нажми <b>«📖 Продолжить обучение»</b>, чтобы я подобрал тебе первый конкретный шаг и тему на 30–40 минут сегодня."
+	case "tasks":
+		taskHint := "открой ближайшую тему из плана"
+		if len(v.Assignments) > 0 {
+			taskHint = fmt.Sprintf("задание <b>#%d %s</b>", v.Assignments[0].Issue, html.EscapeString(v.Assignments[0].Title))
+		}
+		return fmt.Sprintf("⚡ <b>Динамический чекин</b>\n\nУдели следующие <b>30–45 минут</b> практике: %s.\nКак продвигается решение и на каком шаге сейчас остановился(ась)?", taskHint)
+	default:
+		return "🧠 <b>Разминка по Data Science</b>\n\nНебольшой перерыв — отличный повод уделить 30 минут теории и практике. Напиши в чат свой вопрос или нажми <b>«📖 Продолжить обучение»</b>, чтобы получить следующий шаг и мини-квиз!"
+	}
+}
+
+func (b *Bot) callGroqLearnerCoach(ctx context.Context, ghLogin string, v *hubContextView, focus string, idleMins int) string {
+	goals := "Data Science и практика"
+	if v != nil {
+		if len(v.Goals) > 0 {
+			goals = strings.Join(v.Goals, "; ")
+		} else if v.Onboarding != nil && v.Onboarding.Goals != "" {
+			goals = v.Onboarding.Goals
+		}
+	}
+	openAssign := 0
+	passedCnt := 0
+	if v != nil {
+		openAssign = len(v.Assignments)
+		passedCnt = len(v.Progress)
+	}
+	userPrompt := fmt.Sprintf(
+		"Участник: %s. Фокус: %s. Пауза активности в боте: ~%d мин. Цели: %s. Открытых заданий: %d, отмечено тем: %d.\n"+
+			"Напиши короткое, тёплое, но требовательное сообщение (300-500 символов) на русском, чтобы вернуть ученика к учёбе: "+
+			"мотивация, 1 конкретный вопрос (по прогрессу или лёгкий вопрос по DS/Python/математике по уровню) и чёткий микро-шаг на 30 минут. "+
+			"Только Telegram HTML (<b>, <i>), без ** и без <think>.",
+		ghLogin, focus, idleMins, goals, openAssign, passedCnt)
+
+	payload, _ := json.Marshal(map[string]any{
+		"model": "openai/gpt-oss-120b",
+		"messages": []map[string]string{
+			{"role": "system", "content": "Ты заботливый, но настойчивый AI-ментор ученика в DS Learning Hub. Никаких <think> блоков и Markdown (**). Только чистый Telegram HTML."},
+			{"role": "user", "content": userPrompt},
+		},
+		"max_tokens":       1200,
+		"temperature":      0.75,
+		"reasoning_effort": "low",
+	})
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://api.groq.com/openai/v1/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Authorization", "Bearer "+b.cfg.GroqAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "SuperBot-LearnerCoach/1.0")
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var out struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || len(out.Choices) == 0 {
+		return ""
+	}
+	if out.Choices[0].FinishReason != "stop" {
+		return ""
+	}
+	raw := thinkTagRe.ReplaceAllString(out.Choices[0].Message.Content, "")
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	return "⚡ <b>Учебный ментор</b>\n\n" + raw
+}
+
+func (b *Bot) runDynamicUserCoachTick(ctx context.Context, nowMSK time.Time) {
+	if b.learnPrefs == nil {
+		return
+	}
+	if nowMSK.Hour() < 9 || nowMSK.Hour() > 22 {
+		return
+	}
+	nowUTC := time.Now().UTC()
+	for _, u := range b.auth.ListUsers() {
+		if u.ID == b.cfg.TelegramAdminID || u.Role != "user" {
+			continue
+		}
+		pref := b.learnPrefs.Get(u.ID)
+		if !pref.IsDynamicEnabled() {
+			continue
+		}
+
+		lastAct := learninghub.ParsePrefTime(pref.LastActivityAt)
+		if lastAct.IsZero() {
+			lastAct = u.CreatedAt
+		}
+		sinceAct := 120 * time.Minute
+		if !lastAct.IsZero() {
+			sinceAct = nowUTC.Sub(lastAct)
+		}
+		if sinceAct < 60*time.Minute {
+			continue
+		}
+
+		minCoachInterval := 3 * time.Hour
+		if sinceAct >= 12*time.Hour {
+			minCoachInterval = 6 * time.Hour
+		}
+		lastCoach := learninghub.ParsePrefTime(pref.LastCoachSentAt)
+		if !lastCoach.IsZero() && nowUTC.Sub(lastCoach) < minCoachInterval {
+			continue
+		}
+
+		var openTasks []string
+		if b.groups != nil {
+			for _, t := range b.groups.GetTasks(u.ID) {
+				if !t.Done {
+					openTasks = append(openTasks, t.Text)
+				}
+			}
+		}
+
+		focus := "tasks"
+		if len(openTasks) == 0 {
+			focus = "plan_or_topic"
+		}
+		msgText := b.generateDynamicUserCoachText(ctx, u.Username, openTasks, focus)
+		markup := tgbotapi.NewInlineKeyboardMarkup(
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("📋 Мои задачи", fmt.Sprintf("grp_todo_%d", u.ID)),
+				tgbotapi.NewInlineKeyboardButtonData("➕ Добавить задачу", "usr_add_task"),
+			),
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("⏰ Напоминания", fmt.Sprintf("grp_rems_%d", u.ID)),
+			),
+		)
+		b.editOrSendHTML(u.ID, 0, msgText, markup)
+		b.learnPrefs.MarkDynamicCoachSent(u.ID, focus, nowUTC)
+	}
+}
+
+func (b *Bot) generateDynamicUserCoachText(ctx context.Context, username string, openTasks []string, focus string) string {
+	groqKey := ""
+	if b.cfg != nil {
+		groqKey = strings.TrimSpace(b.cfg.GroqAPIKey)
+	}
+	if groqKey != "" {
+		tasksStr := "чек-лист пока пустой"
+		if len(openTasks) > 0 {
+			if len(openTasks) > 4 {
+				openTasks = openTasks[:4]
+			}
+			tasksStr = "открытые задачи: " + strings.Join(openTasks, "; ")
+		}
+		prompt := fmt.Sprintf(
+			"Пользователь: %s. %s. Фокус: %s.\n"+
+				"Напиши короткое дружелюбное динамическое сообщение (250-450 символов) на русском: поддержи темп, "+
+				"если есть открытые задачи — спроси по одной из них и предложи отметить прогресс; если задач нет — предложи добавить 1-2 цели на сегодня в чек-лист или разобрать новую тему. "+
+				"Только Telegram HTML (<b>, <i>), без ** и без <think>.",
+			username, tasksStr, focus)
+		payload, _ := json.Marshal(map[string]any{
+			"model": "openai/gpt-oss-120b",
+			"messages": []map[string]string{
+				{"role": "system", "content": "Ты дружелюбный личный ассистент-трекер в Telegram. Никаких <think> и Markdown (**). Только чистый Telegram HTML."},
+				{"role": "user", "content": prompt},
+			},
+			"max_tokens":       900,
+			"temperature":      0.75,
+			"reasoning_effort": "low",
+		})
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "https://api.groq.com/openai/v1/chat/completions", bytes.NewReader(payload))
+		if err == nil {
+			req.Header.Set("Authorization", "Bearer "+groqKey)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("User-Agent", "SuperBot-UserCoach/1.0")
+			resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+			if err == nil {
+				defer resp.Body.Close()
+				var out struct {
+					Choices []struct {
+						FinishReason string `json:"finish_reason"`
+						Message      struct {
+							Content string `json:"content"`
+						} `json:"message"`
+					} `json:"choices"`
+				}
+				if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&out) == nil && len(out.Choices) > 0 && out.Choices[0].FinishReason == "stop" {
+					raw := strings.TrimSpace(thinkTagRe.ReplaceAllString(out.Choices[0].Message.Content, ""))
+					if raw != "" {
+						return "⚡ <b>Напоминание и фокус</b>\n\n" + raw
+					}
+				}
+			}
+		}
+	}
+
+	if len(openTasks) > 0 {
+		return fmt.Sprintf("⚡ <b>Как идут задачи?</b>\n\nВ твоём чек-листе сейчас <b>%d</b> активных задач (например: «%s»).\nЧто уже удалось закрыть? Нажми «📋 Мои задачи», чтобы отметить прогресс, или напиши сюда!", len(openTasks), html.EscapeString(openTasks[0]))
+	}
+	return "⚡ <b>Время сфокусироваться!</b>\n\nВ твоём чек-листе пока пусто. Накидай 1–2 задачи на сегодня кнопкой <b>«➕ Добавить задачу»</b> или напиши, над чем работаешь — помогу составить план и поставлю напоминания!"
 }

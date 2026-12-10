@@ -135,12 +135,24 @@ func (a *AdminClient) Command(ctx context.Context, command string, payload any) 
 	return a.Call(ctx, http.MethodPost, "/api/command/"+command, payload)
 }
 
-// NotificationPrefs stores per-user morning plan & evening check-in notification settings locally (never in GitHub).
+// NotificationPrefs stores per-user morning plan, evening check-in & dynamic coach settings locally (never in GitHub).
 type UserNotifPref struct {
-	MorningPlan    bool   `json:"morning_plan"`
-	EveningCheckin bool   `json:"evening_checkin"`
-	LastMorningDay string `json:"last_morning_day,omitempty"`
-	LastEveningDay string `json:"last_evening_day,omitempty"`
+	MorningPlan     bool   `json:"morning_plan"`
+	EveningCheckin  bool   `json:"evening_checkin"`
+	DynamicCoach    *bool  `json:"dynamic_coach,omitempty"` // defaults to true when nil
+	LastMorningDay  string `json:"last_morning_day,omitempty"`
+	LastEveningDay  string `json:"last_evening_day,omitempty"`
+	LastActivityAt  string `json:"last_activity_at,omitempty"`
+	LastCoachSentAt string `json:"last_coach_sent_at,omitempty"`
+	LastCoachFocus  string `json:"last_coach_focus,omitempty"`
+}
+
+// IsDynamicEnabled returns true unless the learner explicitly turned dynamic nudges off.
+func (p UserNotifPref) IsDynamicEnabled() bool {
+	if p.DynamicCoach == nil {
+		return true
+	}
+	return *p.DynamicCoach
 }
 
 type PrefsStore struct {
@@ -233,4 +245,57 @@ func (s *PrefsStore) MarkSent(userID int64, kind, day string) {
 		p.LastEveningDay = day
 	}
 	s.saveLocked()
+}
+
+func (s *PrefsStore) ToggleDynamic(userID int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.Users[userID]
+	if p == nil {
+		p = &UserNotifPref{}
+		s.Users[userID] = p
+	}
+	next := !p.IsDynamicEnabled()
+	p.DynamicCoach = &next
+	s.saveLocked()
+	return next
+}
+
+func (s *PrefsStore) TouchActivity(userID int64, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.Users[userID]
+	if p == nil {
+		p = &UserNotifPref{}
+		s.Users[userID] = p
+	}
+	prev := ParsePrefTime(p.LastActivityAt)
+	p.LastActivityAt = at.UTC().Format(time.RFC3339)
+	if prev.IsZero() || at.Sub(prev) >= 2*time.Minute {
+		s.saveLocked()
+	}
+}
+
+func (s *PrefsStore) MarkDynamicCoachSent(userID int64, focus string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.Users[userID]
+	if p == nil {
+		p = &UserNotifPref{}
+		s.Users[userID] = p
+	}
+	p.LastCoachSentAt = at.UTC().Format(time.RFC3339)
+	p.LastCoachFocus = focus
+	s.saveLocked()
+}
+
+func ParsePrefTime(raw string) time.Time {
+	if strings.TrimSpace(raw) == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
 }

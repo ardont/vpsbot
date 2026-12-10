@@ -55,6 +55,9 @@ type Bot struct {
 	sessions        map[int64]string
 	sessionsFile    string
 	sessMu          sync.RWMutex
+	userChatMu      sync.Mutex
+	userChats       map[int64][]map[string]string
+	userPending     map[int64]string
 	lastKbSent      sync.Map // map[int64]time.Time — throttle persistent keyboard resend
 }
 
@@ -320,6 +323,10 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		return
 	}
 
+	if b.learnPrefs != nil && !b.auth.IsAdmin(userID) {
+		b.learnPrefs.TouchActivity(userID, time.Now().UTC())
+	}
+
 	// 1. Handle incoming Photos
 	if msg.Photo != nil && len(msg.Photo) > 0 {
 		b.handleIncomingPhoto(msg)
@@ -338,52 +345,102 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		return
 	}
 
-	// 3. Handle Persistent Bottom Keyboard Buttons
+	// 3. Handle Persistent Bottom Keyboard Buttons (Server/Admin actions strictly locked to RoleAdmin)
 	switch strings.TrimSpace(text) {
 	case "📂 Проекты", "проекты", "проект":
+		if !b.checkAdmin(msg.Chat.ID, userID) {
+			return
+		}
 		b.showProjectsMenu(msg.Chat.ID, 0, userID)
 		return
 	case "📬 Почта":
+		if !b.checkAdmin(msg.Chat.ID, userID) {
+			return
+		}
 		b.replyMail(msg.Chat.ID)
 		return
 	case "📊 Статус", "📊 Сервер":
+		if !b.checkAdmin(msg.Chat.ID, userID) {
+			return
+		}
 		b.replyQuickStatus(msg.Chat.ID)
 		return
 	case "⚡ Приоритеты", "⚡ Турбо Режим":
+		if !b.checkAdmin(msg.Chat.ID, userID) {
+			return
+		}
 		b.sendPriorityMenu(msg.Chat.ID)
 		return
 	case "🛡 Защита", "🛡 Безопасность", "🛡 Firewall":
+		if !b.checkAdmin(msg.Chat.ID, userID) {
+			return
+		}
 		b.showSecurityMenu(msg.Chat.ID, 0)
 		return
 	case "🧹 Очистить RAM", "🧹 Очистить кэш", "🧹 Очистка":
+		if !b.checkAdmin(msg.Chat.ID, userID) {
+			return
+		}
 		b.replyDropCaches(msg.Chat.ID)
 		return
 	case "🔄 Рестарт VPN", "рестарт vpn":
+		if !b.checkAdmin(msg.Chat.ID, userID) {
+			return
+		}
 		b.replyVPNRestart(msg.Chat.ID)
 		return
 	case "🌐 Сервисы", "🌐 Сервисы TS", "сервисы":
+		if !b.checkAdmin(msg.Chat.ID, userID) {
+			return
+		}
 		b.showServicesMenu(msg.Chat.ID, 0)
 		return
 	case "🌐 Сеть & VPN", "🌐 Сеть & TS", "🌍 Сеть & TS", "🌐 Сеть":
+		if !b.checkAdmin(msg.Chat.ID, userID) {
+			return
+		}
 		b.replyNetInfo(msg.Chat.ID)
 		return
 	case "📦 Бэкап", "📦 Бэкапы":
+		if !b.checkAdmin(msg.Chat.ID, userID) {
+			return
+		}
 		b.replyBackupInfo(msg.Chat.ID)
 		return
 	case "📋 Логи", "📋 Логи сервисов":
+		if !b.checkAdmin(msg.Chat.ID, userID) {
+			return
+		}
 		b.replyLogsMenu(msg.Chat.ID)
 		return
+	case "📋 Задачи":
+		b.showGroupChecklist(msg.Chat.ID, 0, msg.Chat.ID)
+		return
+	case "⏰ Напоминания":
+		b.showGroupRemindersList(msg.Chat.ID, msg.Chat.ID)
+		return
+	case "❓ Помощь":
+		b.replyHelp(msg.Chat.ID, userID)
+		return
 	case "🔄 Новый диалог", "🔄 Новый диалог ИИ", "🔄 Сброс контекста":
-		activeProj := b.projMgr.GetUserActiveProject(userID)
-		if activeProj != nil {
-			_ = b.projMgr.ResetProjectConversation(activeProj.Name)
-			b.sendText(msg.Chat.ID, fmt.Sprintf("🔄 <b>Память проекта '%s' очищена!</b>\nНачат новый диалог в контексте этого проекта.", html.EscapeString(activeProj.Name)))
-		} else {
+		if b.auth.IsAdmin(userID) {
+			activeProj := b.projMgr.GetUserActiveProject(userID)
+			if activeProj != nil {
+				_ = b.projMgr.ResetProjectConversation(activeProj.Name)
+				b.sendText(msg.Chat.ID, fmt.Sprintf("🔄 <b>Память проекта '%s' очищена!</b>\nНачат новый диалог в контексте этого проекта.", html.EscapeString(activeProj.Name)))
+				return
+			}
 			b.setSession(userID, "")
 			b.sendText(msg.Chat.ID, "🔄 <b>Контекст очищен!</b>\nНачат новый диалог с Antigravity. Задайте любой вопрос или отправьте файл.")
+		} else {
+			b.resetUserChat(userID)
+			b.sendText(msg.Chat.ID, "🔄 <b>Контекст очищен!</b>\nНачат новый диалог с ИИ-ассистентом.")
 		}
 		return
 	case "⚙️ Меню", "⚙️ Все функции":
+		if !b.checkAdmin(msg.Chat.ID, userID) {
+			return
+		}
 		b.sendMainMenu(msg.Chat.ID, "⚙️ <b>Главное меню SuperBot:</b>\nВыберите действие или категорию:")
 		return
 	case "🎓 Обучение":
@@ -451,13 +508,23 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		switch cmd {
 		case "/start", "/menu":
 			b.syncRoleCommands(msg.Chat.ID, userID)
-			b.sendPersistentKeyboard(msg.Chat.ID, "👋 <b>Добро пожаловать в SuperBot!</b>\nКнопки быстрого доступа (включая «🎓 Обучение») закреплены внизу экрана 👇")
-			b.sendMainMenu(msg.Chat.ID, "⚙️ <b>Интерактивные разделы:</b>")
+			if b.auth.IsAdmin(userID) {
+				b.sendPersistentKeyboard(msg.Chat.ID, "👋 <b>Добро пожаловать в SuperBot!</b>\nКнопки быстрого доступа (включая «🎓 Обучение») закреплены внизу экрана 👇")
+				b.sendMainMenu(msg.Chat.ID, "⚙️ <b>Интерактивные разделы:</b>")
+			} else {
+				b.sendPersistentKeyboard(msg.Chat.ID, "👋 <b>Добро пожаловать в личного ИИ-ассистента!</b>\nВы можете писать вопросы, отправлять голосовые и фото, вести чек-лист задач (`/todo`) и ставить напоминания (`/remind ЧЧ:ММ текст`).")
+			}
 
 		case "/services", "/serv":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
 			b.showServicesMenu(msg.Chat.ID, 0)
 
 		case "/radar", "/jobradar":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
 			b.showJobRadarMenu(msg.Chat.ID, 0)
 
 		case "/dashboard", "/hub":
@@ -513,6 +580,9 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			return
 
 		case "/setkey":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
 			if len(args) < 2 {
 				b.sendText(msg.Chat.ID, "Использование: <code>/setkey groq gsk_...</code> или <code>/setkey openai sk-...</code>")
 				return
@@ -664,12 +734,19 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			b.handleAIQuery(msg.Chat.ID, userID, summaryPrompt, msg.MessageID)
 
 		case "/stats", "/status":
-			b.replyQuickStatus(msg.Chat.ID)
+			if b.checkAdmin(msg.Chat.ID, userID) {
+				b.replyQuickStatus(msg.Chat.ID)
+			}
 
 		case "/sec", "/security", "/firewall", "/lockdown":
-			b.showSecurityMenu(msg.Chat.ID, 0)
+			if b.checkAdmin(msg.Chat.ID, userID) {
+				b.showSecurityMenu(msg.Chat.ID, 0)
+			}
 
 		case "/verbose", "/debug", "/steps", "/details":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
 			enabled := b.toggleVerboseMode(userID)
 			if enabled {
 				b.sendText(msg.Chat.ID, "🔬 <b>Подробный режим ВКЛЮЧЕН!</b>\nТеперь бот будет выводить промежуточные шаги, запускаемые команды и их результаты.")
@@ -678,19 +755,29 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			}
 
 		case "/top":
-			b.replyTop(msg.Chat.ID)
+			if b.checkAdmin(msg.Chat.ID, userID) {
+				b.replyTop(msg.Chat.ID)
+			}
 
 		case "/net":
-			b.replyNet(msg.Chat.ID)
+			if b.checkAdmin(msg.Chat.ID, userID) {
+				b.replyNet(msg.Chat.ID)
+			}
 
 		case "/mail", "/inbox":
-			b.replyMail(msg.Chat.ID)
+			if b.checkAdmin(msg.Chat.ID, userID) {
+				b.replyMail(msg.Chat.ID)
+			}
 
 		case "/drop_caches", "/clean":
-			b.replyDropCaches(msg.Chat.ID)
+			if b.checkAdmin(msg.Chat.ID, userID) {
+				b.replyDropCaches(msg.Chat.ID)
+			}
 
 		case "/backup":
-			b.replyBackupInfo(msg.Chat.ID)
+			if b.checkAdmin(msg.Chat.ID, userID) {
+				b.replyBackupInfo(msg.Chat.ID)
+			}
 
 		case "/make_backup":
 			if b.checkAdmin(msg.Chat.ID, userID) {
@@ -698,7 +785,9 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			}
 
 		case "/errors":
-			b.replyRecentErrors(msg.Chat.ID)
+			if b.checkAdmin(msg.Chat.ID, userID) {
+				b.replyRecentErrors(msg.Chat.ID)
+			}
 
 		case "/turbo_ai":
 			if b.checkAdmin(msg.Chat.ID, userID) {
@@ -716,9 +805,14 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			}
 
 		case "/projects", "/project", "/p":
-			b.showProjectsMenu(msg.Chat.ID, 0, userID)
+			if b.checkAdmin(msg.Chat.ID, userID) {
+				b.showProjectsMenu(msg.Chat.ID, 0, userID)
+			}
 
 		case "/newproject", "/createproject":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
 			if len(args) == 0 {
 				b.sendText(msg.Chat.ID, "Использование: <code>/newproject &lt;имя&gt; [описание]</code>\nНапример: <code>/newproject Parser Парсер цен</code>")
 				return
@@ -738,6 +832,9 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			b.showProjectDashboard(msg.Chat.ID, 0, userID, proj.Name)
 
 		case "/run":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
 			activeProj := b.projMgr.GetUserActiveProject(userID)
 			if activeProj == nil {
 				b.sendText(msg.Chat.ID, "⚠️ Сначала выберите активный проект в <code>/projects</code>, чтобы запускать скрипты.")
@@ -750,6 +847,9 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			b.handleRunScript(msg.Chat.ID, userID, activeProj.Name, args[0], false)
 
 		case "/cron":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
 			activeProj := b.projMgr.GetUserActiveProject(userID)
 			if activeProj == nil {
 				b.sendText(msg.Chat.ID, "⚠️ Сначала выберите активный проект в <code>/projects</code>, чтобы управлять расписанием.")
@@ -769,16 +869,24 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			b.sendText(msg.Chat.ID, fmt.Sprintf("✅ <b>Задача по расписанию добавлена!</b>\nПроект: <code>%s</code>\nРасписание: <code>%s</code>\nКоманда: <code>%s</code>", html.EscapeString(activeProj.Name), html.EscapeString(job.CronExpr), html.EscapeString(job.Command)))
 
 		case "/new", "/reset":
-			activeProj := b.projMgr.GetUserActiveProject(userID)
-			if activeProj != nil {
-				_ = b.projMgr.ResetProjectConversation(activeProj.Name)
-				b.sendText(msg.Chat.ID, fmt.Sprintf("🔄 <b>Память проекта '%s' очищена!</b>\nНачат новый диалог в контексте этого проекта.", html.EscapeString(activeProj.Name)))
-			} else {
+			if b.auth.IsAdmin(userID) {
+				activeProj := b.projMgr.GetUserActiveProject(userID)
+				if activeProj != nil {
+					_ = b.projMgr.ResetProjectConversation(activeProj.Name)
+					b.sendText(msg.Chat.ID, fmt.Sprintf("🔄 <b>Память проекта '%s' очищена!</b>\nНачат новый диалог в контексте этого проекта.", html.EscapeString(activeProj.Name)))
+					return
+				}
 				b.setSession(userID, "")
 				b.sendText(msg.Chat.ID, "🔄 <b>Контекст очищен!</b>\nНачат новый диалог с Antigravity. Задайте любой вопрос.")
+			} else {
+				b.resetUserChat(userID)
+				b.sendText(msg.Chat.ID, "🔄 <b>Контекст очищен!</b>\nНачат новый диалог с ИИ-ассистентом.")
 			}
 
 		case "/ls", "/files":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
 			targetPath := "/root"
 			if len(args) > 0 {
 				targetPath = args[0]
@@ -786,6 +894,9 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			b.replyListFiles(msg.Chat.ID, targetPath)
 
 		case "/find":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
 			if len(args) == 0 {
 				b.sendText(msg.Chat.ID, "Укажите имя для поиска: <code>/find nginx</code>")
 				return
@@ -793,6 +904,9 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			b.replyFind(msg.Chat.ID, args[0])
 
 		case "/send":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
 			if len(args) == 0 {
 				b.sendText(msg.Chat.ID, "Укажите путь к файлу или папке: <code>/send /root/test.txt</code>")
 				return
@@ -884,6 +998,13 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		return
 	}
 
+	// 3c. Handle pending interactive task/reminder prompt for non-admin users
+	if !b.auth.IsAdmin(userID) && !strings.HasPrefix(text, "/") && text != "" {
+		if b.processUserPendingInput(msg, text) {
+			return
+		}
+	}
+
 	// 4. Normal text query -> send to Antigravity AI Bridge with quote / reply context
 	enrichedPrompt := buildPromptWithReplyContext(msg, b.api.Self.UserName)
 	if isGroup {
@@ -908,12 +1029,18 @@ func (b *Bot) handleIncomingPhoto(msg *IncomingMessage) {
 	statusMsg, _ := b.api.Send(tgbotapi.NewMessage(msg.Chat.ID, "📸 <i>Загружаю фото и провожу OCR анализ...</i>"))
 
 	timestamp := time.Now().Unix()
-	activeProj := b.projMgr.GetUserActiveProject(msg.From.ID)
+	var activeProj *projects.Project
+	if b.auth.IsAdmin(msg.From.ID) {
+		activeProj = b.projMgr.GetUserActiveProject(msg.From.ID)
+	}
 	var localPath string
 	if activeProj != nil {
 		localPath = filepath.Join(activeProj.Path, fmt.Sprintf("photo_%d.jpg", timestamp))
 	} else {
 		localPath = fmt.Sprintf("/tmp/user_upload_%d.jpg", timestamp)
+	}
+	if !b.auth.IsAdmin(msg.From.ID) {
+		defer os.Remove(localPath)
 	}
 
 	if err := b.downloadTelegramFile(largest.FileID, localPath); err != nil {
@@ -938,13 +1065,17 @@ func (b *Bot) handleIncomingPhoto(msg *IncomingMessage) {
 		prompt.WriteString(replyCtx)
 		prompt.WriteString("\n\n")
 	}
-	if activeProj != nil {
-		prompt.WriteString(fmt.Sprintf("Пользователь загрузил изображение в проект '%s' (сохранено в '%s').\n", activeProj.Name, localPath))
-	} else {
-		prompt.WriteString(fmt.Sprintf("Пользователь прислал изображение (сохранено на сервере в '%s').\n", localPath))
+	if b.auth.IsAdmin(msg.From.ID) {
+		if activeProj != nil {
+			prompt.WriteString(fmt.Sprintf("Пользователь загрузил изображение в проект '%s' (сохранено в '%s').\n", activeProj.Name, localPath))
+		} else {
+			prompt.WriteString(fmt.Sprintf("Пользователь прислал изображение (сохранено на сервере в '%s').\n", localPath))
+		}
 	}
 	if ocrText != "" {
 		prompt.WriteString(fmt.Sprintf("Распознанный текст на изображении (Tesseract OCR):\n\"\"\"\n%s\n\"\"\"\n\n", ocrText))
+	} else if !b.auth.IsAdmin(msg.From.ID) {
+		prompt.WriteString("На присланном изображении текст (OCR) не обнаружен.\n\n")
 	}
 	prompt.WriteString(fmt.Sprintf("Вопрос / задание пользователя: %s", caption))
 
@@ -966,12 +1097,18 @@ func (b *Bot) handleIncomingDocument(msg *IncomingMessage) {
 	statusMsg, _ := b.api.Send(tgbotapi.NewMessage(msg.Chat.ID, fmt.Sprintf("📄 <i>Загружаю файл '%s'...</i>", html.EscapeString(fileName))))
 
 	timestamp := time.Now().Unix()
-	activeProj := b.projMgr.GetUserActiveProject(msg.From.ID)
+	var activeProj *projects.Project
+	if b.auth.IsAdmin(msg.From.ID) {
+		activeProj = b.projMgr.GetUserActiveProject(msg.From.ID)
+	}
 	var localPath string
 	if activeProj != nil {
 		localPath = filepath.Join(activeProj.Path, filepath.Base(fileName))
 	} else {
 		localPath = fmt.Sprintf("/tmp/user_doc_%d_%s", timestamp, filepath.Base(fileName))
+	}
+	if !b.auth.IsAdmin(msg.From.ID) {
+		defer os.Remove(localPath)
 	}
 
 	if err := b.downloadTelegramFile(doc.FileID, localPath); err != nil {
@@ -992,7 +1129,14 @@ func (b *Bot) handleIncomingDocument(msg *IncomingMessage) {
 		prompt.WriteString(replyCtx)
 		prompt.WriteString("\n\n")
 	}
-	if activeProj != nil {
+	if !b.auth.IsAdmin(msg.From.ID) {
+		rawBytes, _ := os.ReadFile(localPath)
+		if len(rawBytes) > 6000 {
+			rawBytes = rawBytes[:6000]
+		}
+		snippet := strings.ToValidUTF8(string(rawBytes), "")
+		prompt.WriteString(fmt.Sprintf("Пользователь прислал документ '%s'.\nСодержимое (фрагмент):\n\"\"\"\n%s\n\"\"\"\n\nВопрос: %s", fileName, snippet, caption))
+	} else if activeProj != nil {
 		prompt.WriteString(fmt.Sprintf("Пользователь отправил файл '%s' в проект '%s' (сохранен в '%s').\nВопрос / задание пользователя: %s", fileName, activeProj.Name, localPath, caption))
 	} else {
 		prompt.WriteString(fmt.Sprintf("Пользователь отправил файл '%s' (сохранен на сервере в '%s').\nВопрос / задание пользователя: %s", fileName, localPath, caption))
@@ -1268,6 +1412,51 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 	// Allow Admin in Learning UI to use learn_* callbacks
 	if b.auth.IsAdmin(userID) && strings.HasPrefix(data, "learn_") {
 		b.handleLearnerCallback(cb, answerCb)
+		return
+	}
+
+	// Strictly isolate non-admin callbacks (RoleUser cannot trigger server/mail/backup/files/projects callbacks)
+	if !b.auth.IsAdmin(userID) {
+		if b.learnPrefs != nil {
+			b.learnPrefs.TouchActivity(userID, time.Now().UTC())
+		}
+		switch data {
+		case "usr_add_task":
+			b.promptUserInput(chatID, userID, "addtask", "📝 Напишите текст новой задачи одним сообщением:")
+			return
+		case "usr_add_rem":
+			b.promptUserInput(chatID, userID, "addrem", "⏰ Напишите время по МСК и текст напоминания:\nНапример: <code>19:00 Повторить алгоритмы</code>")
+			return
+		case "usr_cancel_input":
+			b.clearUserPending(userID)
+			b.sendText(chatID, "❎ Ввод отменён.")
+			return
+		case "usr_dyn_toggle":
+			if b.learnPrefs != nil {
+				on := b.learnPrefs.ToggleDynamic(userID)
+				state := "выключены"
+				if on {
+					state = "включены (09:00–22:00 МСК по вашей активности)"
+				}
+				b.sendText(chatID, fmt.Sprintf("⚡ Динамические напоминания: <b>%s</b>.", state))
+				b.showGroupRemindersList(chatID, chatID)
+			}
+			return
+		}
+		if b.handlePersonalTodoAndReminderCallback(cb) {
+			return
+		}
+		if strings.HasPrefix(data, "ai_opt:") {
+			selectedOpt := strings.TrimPrefix(data, "ai_opt:")
+			b.handleAIQuery(chatID, userID, selectedOpt, 0)
+			return
+		}
+		if data == "act_new_ai" {
+			b.resetUserChat(userID)
+			b.sendText(chatID, "🔄 <b>Контекст очищен!</b>\nНачат новый диалог.")
+			return
+		}
+		answerCb("⛔ Доступ ограничен: функция только для администратора.", true)
 		return
 	}
 
@@ -1800,7 +1989,15 @@ func (b *Bot) syncRoleCommands(chatID, userID int64) {
 			{Command: "help", Description: "Справка"},
 		}
 	} else {
-		return
+		cmds = []tgbotapi.BotCommand{
+			{Command: "start", Description: "Меню ИИ-ассистента"},
+			{Command: "todo", Description: "Список задач"},
+			{Command: "addtask", Description: "Добавить задачу"},
+			{Command: "remind", Description: "Напоминание (/remind 19:00 текст)"},
+			{Command: "reminders", Description: "Мои напоминания"},
+			{Command: "new", Description: "Новый диалог с ИИ"},
+			{Command: "help", Description: "Справка"},
+		}
 	}
 	_, _ = b.api.Request(tgbotapi.NewSetMyCommandsWithScope(tgbotapi.NewBotCommandScopeChat(chatID), cmds...))
 }
@@ -1850,23 +2047,16 @@ func (b *Bot) getJobseekerKeyboard() tgbotapi.ReplyKeyboardMarkup {
 func (b *Bot) getDefaultPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
 	keyboard := tgbotapi.NewReplyKeyboard(
 		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("📂 Проекты"),
-			tgbotapi.NewKeyboardButton("📬 Почта"),
-			tgbotapi.NewKeyboardButton("📊 Статус"),
+			tgbotapi.NewKeyboardButton("📋 Задачи"),
+			tgbotapi.NewKeyboardButton("⏰ Напоминания"),
 		),
 		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("📦 Бэкап"),
-			tgbotapi.NewKeyboardButton("⚡ Приоритеты"),
-			tgbotapi.NewKeyboardButton("🛡 Защита"),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("🧹 Очистить RAM"),
 			tgbotapi.NewKeyboardButton("🔄 Новый диалог"),
-			tgbotapi.NewKeyboardButton("⚙️ Меню"),
+			tgbotapi.NewKeyboardButton("❓ Помощь"),
 		),
 	)
 	keyboard.ResizeKeyboard = true
-	keyboard.InputFieldPlaceholder = "Спросите ИИ или выберите команду..."
+	keyboard.InputFieldPlaceholder = "Напишите вопрос, отправьте голос или фото..."
 	return keyboard
 }
 
@@ -2629,6 +2819,23 @@ func (b *Bot) replyHelp(chatID, userID int64) {
 	isAdmin := b.auth.IsAdmin(userID)
 
 	var sb strings.Builder
+	if !isAdmin {
+		sb.WriteString("<b>🤖 Личный ИИ-ассистент</b>\n\n")
+		sb.WriteString("<b>📋 Задачи и напоминания:</b>\n")
+		sb.WriteString("• /todo — Список задач\n")
+		sb.WriteString("• /addtask &lt;текст&gt; — Добавить задачу\n")
+		sb.WriteString("• /done &lt;id&gt; — Отметить задачу выполненной\n")
+		sb.WriteString("• /remind &lt;ЧЧ:ММ&gt; &lt;текст&gt; — Напоминание по МСК\n")
+		sb.WriteString("• /reminders — Мои напоминания\n")
+		sb.WriteString("• /new — Начать новый диалог\n\n")
+		sb.WriteString("<b>🧠 Возможности ИИ:</b>\n")
+		sb.WriteString("• Ответы на вопросы, планы и roadmap под ваши цели\n")
+		sb.WriteString("• Голосовые сообщения и аудио (расшифровка + ответ)\n")
+		sb.WriteString("• Фотографии, скриншоты и текстовые документы")
+		b.sendPersistentKeyboard(chatID, sb.String())
+		return
+	}
+
 	sb.WriteString("<b>🤖 SuperBot — Панель управления VPS</b>\n\n")
 	sb.WriteString("<b>⚡ Мгновенные команды (0.1 сек, Zero-Token):</b>\n")
 	sb.WriteString("• /stats — Метрики CPU, RAM, ZRAM/Swap, Диск, Uptime\n")
@@ -2691,6 +2898,10 @@ func (b *Bot) sendTyping(chatID int64) error {
 // ==============================================================================
 
 func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID int) {
+	if !b.auth.IsAdmin(userID) {
+		b.handleUserChatAI(chatID, userID, prompt, replyToMsgID)
+		return
+	}
 	_ = b.sendTyping(chatID)
 	startTime := time.Now()
 
@@ -2941,10 +3152,12 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 	// Deliver reply safely
 	b.sendHTMLChunked(chatID, formatted.HTMLText, optMarkup, replyToMsgID)
 
-	// Automatically send any server files referenced in the response (e.g. file:///etc/os-release)
-	for _, fPath := range formatted.Files {
-		if _, err := os.Stat(fPath); err == nil {
-			b.replySendFile(chatID, fPath)
+	// Automatically send any server files referenced in the response (Admin only!)
+	if b.auth.IsAdmin(userID) {
+		for _, fPath := range formatted.Files {
+			if _, err := os.Stat(fPath); err == nil {
+				b.replySendFile(chatID, fPath)
+			}
 		}
 	}
 }
@@ -2958,6 +3171,10 @@ func (b *Bot) sendText(chatID int64, text string) {
 }
 
 func (b *Bot) sendTextWithMenu(chatID int64, text string) {
+	if chatID > 0 && !b.auth.IsAdmin(chatID) {
+		b.sendText(chatID, text)
+		return
+	}
 	markup := b.getMainMenuMarkup()
 	b.sendHTMLChunked(chatID, text, &markup, 0)
 }
@@ -3056,4 +3273,209 @@ func (b *Bot) sendHTMLChunked(chatID int64, text string, markup *tgbotapi.Inline
 			_, _ = b.api.Send(msg)
 		}
 	}
+}
+
+func (b *Bot) resetUserChat(userID int64) {
+	b.userChatMu.Lock()
+	defer b.userChatMu.Unlock()
+	if b.userChats != nil {
+		delete(b.userChats, userID)
+	}
+	if b.userPending != nil {
+		delete(b.userPending, userID)
+	}
+}
+
+func (b *Bot) clearUserPending(userID int64) {
+	b.userChatMu.Lock()
+	defer b.userChatMu.Unlock()
+	if b.userPending != nil {
+		delete(b.userPending, userID)
+	}
+}
+
+func (b *Bot) promptUserInput(chatID, userID int64, kind, prompt string) {
+	b.userChatMu.Lock()
+	if b.userPending == nil {
+		b.userPending = make(map[int64]string)
+	}
+	b.userPending[userID] = kind
+	b.userChatMu.Unlock()
+
+	msg := tgbotapi.NewMessage(chatID, prompt)
+	msg.ParseMode = "HTML"
+	msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(tgbotapi.NewInlineKeyboardButtonData("❌ Отмена", "usr_cancel_input")),
+	)
+	_, _ = b.api.Send(msg)
+}
+
+func (b *Bot) processUserPendingInput(msg *IncomingMessage, text string) bool {
+	userID := msg.From.ID
+	chatID := msg.Chat.ID
+
+	b.userChatMu.Lock()
+	kind := ""
+	if b.userPending != nil {
+		kind = b.userPending[userID]
+		delete(b.userPending, userID)
+	}
+	b.userChatMu.Unlock()
+
+	if kind == "" {
+		return false
+	}
+
+	switch kind {
+	case "addtask":
+		author := msg.From.FirstName
+		if msg.From.UserName != "" {
+			author = "@" + msg.From.UserName
+		}
+		_, err := b.groups.AddTask(chatID, "Личный чат", strings.TrimSpace(text), author)
+		if err != nil {
+			b.sendText(chatID, fmt.Sprintf("❌ Не удалось добавить задачу: %s", html.EscapeString(err.Error())))
+			return true
+		}
+		b.showGroupChecklist(chatID, 0, chatID)
+		return true
+
+	case "addrem":
+		parts := strings.Fields(strings.TrimSpace(text))
+		if len(parts) < 2 {
+			b.promptUserInput(chatID, userID, "addrem", "⚠️ Укажите время и текст. Например: <code>19:00 Повторить тему</code>")
+			return true
+		}
+		hm := strings.Split(parts[0], ":")
+		if len(hm) != 2 {
+			b.promptUserInput(chatID, userID, "addrem", "⚠️ Время должно быть в формате <code>ЧЧ:ММ</code> по Москве. Например: <code>19:00 Сделать практику</code>")
+			return true
+		}
+		h, errH := strconv.Atoi(hm[0])
+		m, errM := strconv.Atoi(hm[1])
+		if errH != nil || errM != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+			b.promptUserInput(chatID, userID, "addrem", "⚠️ Неверное время (часы 0-23, минуты 0-59). Попробуйте ещё раз:")
+			return true
+		}
+		timeFmt := fmt.Sprintf("%02d:%02d", h, m)
+		remText := strings.Join(parts[1:], " ")
+		_, err := b.groups.AddReminder(chatID, "Личный диалог", timeFmt, remText)
+		if err != nil {
+			b.sendText(chatID, fmt.Sprintf("❌ Не удалось сохранить напоминание: %s", html.EscapeString(err.Error())))
+			return true
+		}
+		b.showGroupRemindersList(chatID, chatID)
+		return true
+	}
+	return false
+}
+
+// handleUserChatAI serves RoleUser via an isolated, tool-free Groq AI session (never root Antigravity/VPS/mail).
+func (b *Bot) handleUserChatAI(chatID, userID int64, prompt string, replyToMsgID int) {
+	groqKey := ""
+	if b.cfg != nil {
+		groqKey = strings.TrimSpace(b.cfg.GroqAPIKey)
+	}
+	if groqKey == "" {
+		groqKey = strings.TrimSpace(os.Getenv("GROQ_API_KEY"))
+	}
+	if groqKey == "" {
+		b.sendText(chatID, "🤖 ИИ-диалог временно недоступен. Вы можете пользоваться задачами (/todo, /addtask) и напоминаниями (/remind).")
+		return
+	}
+
+	_ = b.sendTyping(chatID)
+
+	b.userChatMu.Lock()
+	if b.userChats == nil {
+		b.userChats = make(map[int64][]map[string]string)
+	}
+	hist := append([]map[string]string(nil), b.userChats[userID]...)
+	b.userChatMu.Unlock()
+
+	var openTasks []string
+	if b.groups != nil {
+		for _, t := range b.groups.GetTasks(chatID) {
+			if !t.Done {
+				openTasks = append(openTasks, t.Text)
+			}
+		}
+	}
+	tasksNote := "Открытых задач в чек-листе пока нет."
+	if len(openTasks) > 0 {
+		if len(openTasks) > 6 {
+			openTasks = openTasks[:6]
+		}
+		tasksNote = "Текущие открытые задачи пользователя в чек-листе: " + strings.Join(openTasks, "; ") + "."
+	}
+
+	msgs := []map[string]string{
+		{
+			"role": "system",
+			"content": "Ты — дружелюбный и полезный личный ИИ-ассистент в Telegram. " +
+				"У тебя НЕТ доступа к серверу VPS, файловой системе, терминалу, VPN и почте администратора — если пользователь спрашивает про сервер, почту или админ-функции, вежливо скажи, что эти данные доступны только администратору. " +
+				"У пользователя есть личный чек-лист задач (/todo, /addtask, кнопка «📋 Задачи») и ежедневные напоминания (/remind ЧЧ:ММ текст, кнопка «⏰ Напоминания»). " +
+				tasksNote + " Помогай с планами/roadmap, учёбой, разбором фото/текста, задачами и любыми вопросами. Пиши кратко и понятно на русском.",
+		},
+	}
+	msgs = append(msgs, hist...)
+	msgs = append(msgs, map[string]string{"role": "user", "content": prompt})
+
+	payload, _ := json.Marshal(map[string]any{
+		"model":            "openai/gpt-oss-120b",
+		"messages":         msgs,
+		"max_tokens":       1600,
+		"temperature":      0.7,
+		"reasoning_effort": "low",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.groq.com/openai/v1/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		b.sendText(chatID, "⚠️ Не удалось сформировать запрос к ИИ.")
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+groqKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "SuperBot-UserChat/1.0")
+
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		b.sendText(chatID, "⚠️ Временная ошибка связи с ИИ. Попробуйте позже.")
+		return
+	}
+	defer resp.Body.Close()
+
+	var out struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&out) != nil || len(out.Choices) == 0 {
+		b.sendText(chatID, "⚠️ ИИ временно не ответил. Попробуйте повторить запрос.")
+		return
+	}
+
+	reply := strings.TrimSpace(thinkTagRe.ReplaceAllString(out.Choices[0].Message.Content, ""))
+	if reply == "" {
+		b.sendText(chatID, "⚠️ Получен пустой ответ. Попробуйте переформулировать.")
+		return
+	}
+
+	b.userChatMu.Lock()
+	updated := append(b.userChats[userID],
+		map[string]string{"role": "user", "content": prompt},
+		map[string]string{"role": "assistant", "content": reply},
+	)
+	if len(updated) > 12 {
+		updated = updated[len(updated)-12:]
+	}
+	b.userChats[userID] = updated
+	b.userChatMu.Unlock()
+
+	formatted := formatter.ConvertMarkdownToTelegramHTML(reply)
+	b.sendHTMLChunked(chatID, formatted.HTMLText, nil, replyToMsgID)
 }
