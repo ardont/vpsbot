@@ -8,7 +8,6 @@ import (
 	"html"
 	"io"
 	"log"
-	"mime/multipart"
 	"net/http"
 	"os"
 	"os/exec"
@@ -59,6 +58,9 @@ type Bot struct {
 	userChats       map[int64][]map[string]string
 	userPending     map[int64]string
 	lastKbSent      sync.Map // map[int64]time.Time — throttle persistent keyboard resend
+	audioMu         sync.Mutex
+	audioBatches    map[int64]*audioBatchState
+	mediaGroups     map[string]*mediaGroupBuffer
 }
 
 // New creates a new Telegram bot router.
@@ -693,6 +695,10 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			b.sendText(msg.Chat.ID, fmt.Sprintf("✅ <b>Задача добавлена в чек-лист!</b>\n\n📌 <b>%s</b> <i>(добавил %s)</i>\n🆔 <code>%s</code>\n\nПосмотреть все: /todo", html.EscapeString(task.Text), html.EscapeString(author), task.ID))
 
 		case "/done":
+			if len(args) == 0 && b.auth.IsAdmin(userID) && b.hasActiveAudioBatch(msg.Chat.ID) {
+				b.runAudioBatch(msg.Chat.ID, userID)
+				return
+			}
 			if len(args) == 0 {
 				b.sendText(msg.Chat.ID, "Использование: <code>/done &lt;ID задачи&gt;</code>\nПример: <code>/done t_123456</code>\nСписок задач: /todo")
 				return
@@ -737,6 +743,41 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			if b.checkAdmin(msg.Chat.ID, userID) {
 				b.replyQuickStatus(msg.Chat.ID)
 			}
+
+		case "/batch", "/audio_batch":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
+			b.startAudioBatch(msg.Chat.ID, userID, strings.Join(args, " "))
+			return
+
+		case "/merge":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
+			b.runAudioBatch(msg.Chat.ID, userID)
+			return
+
+		case "/cancel_batch":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
+			b.cancelAudioBatch(msg.Chat.ID)
+			return
+
+		case "/split":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
+			b.handleSplitCommand(msg.Chat.ID, args)
+			return
+
+		case "/transcribe":
+			if !b.checkAdmin(msg.Chat.ID, userID) {
+				return
+			}
+			b.handleTranscribeCommand(msg.Chat.ID, userID, args)
+			return
 
 		case "/sec", "/security", "/firewall", "/lockdown":
 			if b.checkAdmin(msg.Chat.ID, userID) {
@@ -1093,6 +1134,39 @@ func (b *Bot) handleIncomingDocument(msg *IncomingMessage) {
 		fileName = "user_document.bin"
 	}
 
+	if b.auth.IsAdmin(msg.From.ID) {
+		if b.hasActiveAudioBatch(msg.Chat.ID) {
+			b.appendToAudioBatch(msg, doc.FileID, fileName)
+			return
+		}
+		ext := filepath.Ext(fileName)
+		lowCap := strings.ToLower(strings.TrimSpace(msg.Caption))
+		wantsTranscript := strings.Contains(lowCap, "расшифр") || strings.Contains(lowCap, "транскриб") || strings.Contains(lowCap, "md")
+		if isPureAudioExt(ext) || (isMediaTranscriptExt(ext) && wantsTranscript) {
+			if msg.MediaGroupID != "" && b.handleIncomingMediaGroupAudio(msg, doc.FileID, fileName) {
+				return
+			}
+			workDir, err := os.MkdirTemp("", "docaudio_")
+			if err != nil {
+				b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка temp-папки: %s", html.EscapeString(err.Error())))
+				return
+			}
+			defer os.RemoveAll(workDir)
+
+			localAudio := filepath.Join(workDir, filepath.Base(fileName))
+			if err := b.downloadTelegramFile(doc.FileID, localAudio); err != nil {
+				if strings.Contains(strings.ToLower(err.Error()), "too big") {
+					b.sendText(msg.Chat.ID, "⚠️ <b>Telegram не отдаёт ботам файлы больше 20 МБ целиком.</b>\n\nКак обработать длинную запись:\n1. Отправь файл частями по ≤20 МБ через <code>/batch</code> (я сам соединю расшифровки в один <code>.md</code>)\n2. Или скинь прямую ссылку / загрузи в FileBrowser и запусти <code>/transcribe &lt;URL_или_путь&gt;</code>")
+					return
+				}
+				b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка скачивания аудиофайла: %s", html.EscapeString(err.Error())))
+				return
+			}
+			b.runMergedAudioPipeline(msg.Chat.ID, msg.From.ID, msg.MessageID, fileName, []string{localAudio}, workDir, msg.Caption, wantsSplitAudioParts(msg.Caption))
+			return
+		}
+	}
+
 	_ = b.sendTyping(msg.Chat.ID)
 	statusMsg, _ := b.api.Send(tgbotapi.NewMessage(msg.Chat.ID, fmt.Sprintf("📄 <i>Загружаю файл '%s'...</i>", html.EscapeString(fileName))))
 
@@ -1176,29 +1250,43 @@ func (b *Bot) downloadTelegramFile(fileID, destPath string) error {
 // ==============================================================================
 
 func (b *Bot) handleIncomingVoice(msg *IncomingMessage) {
-	var fileID string
-	var ext string
+	var fileID, fileName, ext string
+	var duration, fileSize int
+	isAudioAttach := false
 	if msg.Voice != nil {
 		fileID = msg.Voice.FileID
 		ext = ".ogg"
+		fileName = fmt.Sprintf("voice_%d.ogg", time.Now().Unix())
+		duration = msg.Voice.Duration
+		fileSize = msg.Voice.FileSize
 	} else if msg.Audio != nil {
+		isAudioAttach = true
 		fileID = msg.Audio.FileID
-		ext = filepath.Ext(msg.Audio.FileName)
+		fileName = msg.Audio.FileName
+		ext = filepath.Ext(fileName)
 		if ext == "" {
 			ext = ".mp3"
 		}
+		if fileName == "" {
+			fileName = fmt.Sprintf("audio_%d%s", time.Now().Unix(), ext)
+		}
+		duration = msg.Audio.Duration
+		fileSize = msg.Audio.FileSize
 	} else {
 		return
 	}
 
-	groqKey := strings.TrimSpace(os.Getenv("GROQ_API_KEY"))
-	if groqKey == "" && b.cfg != nil {
-		groqKey = b.cfg.GroqAPIKey
+	if b.auth.IsAdmin(msg.From.ID) {
+		if b.hasActiveAudioBatch(msg.Chat.ID) {
+			b.appendToAudioBatch(msg, fileID, fileName)
+			return
+		}
+		if msg.MediaGroupID != "" && b.handleIncomingMediaGroupAudio(msg, fileID, fileName) {
+			return
+		}
 	}
-	openaiKey := strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
-	if openaiKey == "" && b.cfg != nil {
-		openaiKey = b.cfg.OpenAIAPIKey
-	}
+
+	groqKey, openaiKey := b.resolveSTTKeys()
 
 	if groqKey == "" && openaiKey == "" {
 		notice := "🎙️ <b>Голосовое сообщение получено!</b>\n\n" +
@@ -1209,6 +1297,36 @@ func (b *Bot) handleIncomingVoice(msg *IncomingMessage) {
 			"<code>/setkey groq gsk_ВАШ_КЛЮЧ</code>\n\n" +
 			"<i>Нагрузка на сервер: 0% CPU и 0 МБ RAM (распознавание полностью в облаке).</i>"
 		b.sendText(msg.Chat.ID, notice)
+		return
+	}
+
+	lowCap := strings.ToLower(strings.TrimSpace(msg.Caption))
+	needsLongPipeline := b.auth.IsAdmin(msg.From.ID) && (isAudioAttach ||
+		duration > 360 ||
+		fileSize > fastPathMaxBytes ||
+		wantsSplitAudioParts(lowCap) ||
+		strings.Contains(lowCap, "расшифр") ||
+		strings.Contains(lowCap, "транскриб") ||
+		strings.Contains(lowCap, "md"))
+
+	if needsLongPipeline {
+		workDir, err := os.MkdirTemp("", "voiceaudio_")
+		if err != nil {
+			b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка temp-папки: %s", html.EscapeString(err.Error())))
+			return
+		}
+		defer os.RemoveAll(workDir)
+
+		localPath := filepath.Join(workDir, filepath.Base(fileName))
+		if err := b.downloadTelegramFile(fileID, localPath); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "too big") {
+				b.sendText(msg.Chat.ID, "⚠️ <b>Файл больше 20 МБ (лимит Telegram Bot API).</b>\nОтправь его частями через <code>/batch</code> или ссылкой через <code>/transcribe &lt;URL&gt;</code>.")
+				return
+			}
+			b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка загрузки аудио: %s", html.EscapeString(err.Error())))
+			return
+		}
+		b.runMergedAudioPipeline(msg.Chat.ID, msg.From.ID, msg.MessageID, fileName, []string{localPath}, workDir, msg.Caption, wantsSplitAudioParts(msg.Caption))
 		return
 	}
 
@@ -1259,78 +1377,7 @@ func (b *Bot) handleIncomingVoice(msg *IncomingMessage) {
 }
 
 func (b *Bot) transcribeAudioCloud(audioPath, groqKey, openaiKey string) (string, error) {
-	file, err := os.Open(audioPath)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-
-	var apiURL, apiKey, model string
-	if groqKey != "" {
-		apiURL = "https://api.groq.com/openai/v1/audio/transcriptions"
-		apiKey = groqKey
-		model = "whisper-large-v3-turbo"
-	} else {
-		apiURL = "https://api.openai.com/v1/audio/transcriptions"
-		apiKey = openaiKey
-		model = "whisper-1"
-	}
-
-	body := &bytes.Buffer{}
-	writer := multipart.NewWriter(body)
-
-	part, err := writer.CreateFormFile("file", filepath.Base(audioPath))
-	if err != nil {
-		return "", err
-	}
-	if _, err := io.Copy(part, file); err != nil {
-		return "", err
-	}
-
-	_ = writer.WriteField("model", model)
-	_ = writer.WriteField("response_format", "json")
-	if err := writer.Close(); err != nil {
-		return "", err
-	}
-
-	req, err := http.NewRequest("POST", apiURL, body)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("API вернул статус %d: %s", resp.StatusCode, string(respBytes))
-	}
-
-	var res struct {
-		Text  string `json:"text"`
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(respBytes, &res); err != nil {
-		return "", fmt.Errorf("ошибка парсинга ответа: %w", err)
-	}
-
-	if res.Error.Message != "" {
-		return "", fmt.Errorf("%s", res.Error.Message)
-	}
-
-	return res.Text, nil
+	return b.transcribeAudioCloudWithPrompt(audioPath, groqKey, openaiKey, "")
 }
 
 func appendOrUpdateEnv(filePath, key, val string) error {
@@ -1387,6 +1434,10 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 
 	// Process Admin Learning & AI Control Center Callbacks (Admin only)
 	if b.handleAdminLearningCallback(cb, answerCb) {
+		return
+	}
+
+	if b.handleAudioCallback(cb, answerCb) {
 		return
 	}
 
@@ -2718,6 +2769,11 @@ func (b *Bot) replySendFile(chatID int64, rawPath string) {
 		defer os.Remove(filePath)
 	}
 
+	if fi, statErr := os.Stat(filePath); statErr == nil && fi.Size() > 45*1024*1024 {
+		b.handleSplitCommand(chatID, []string{filePath, "18"})
+		return
+	}
+
 	doc := tgbotapi.NewDocument(chatID, tgbotapi.FilePath(filePath))
 	docName := filepath.Base(filePath)
 	if isZip {
@@ -2864,6 +2920,12 @@ func (b *Bot) replyHelp(chatID, userID int64) {
 	sb.WriteString("• /newproject &lt;имя&gt; [описание] — Создать новый проект\n")
 	sb.WriteString("• /run &lt;скрипт&gt; — Запуск скрипта внутри активного проекта\n")
 	sb.WriteString("• /cron &lt;расписание&gt; &lt;команда&gt; — Добавить задачу по расписанию\n\n")
+
+	sb.WriteString("<b>🎙️ Длинные аудио и большие файлы:</b>\n")
+	sb.WriteString("• Пришли аудио/WAV/MP3/альбом — порежу на части, расшифрую и склею в один <code>.md</code>\n")
+	sb.WriteString("• /batch — загрузить несколько частей до 20 МБ и склеить кнопкой (или /merge)\n")
+	sb.WriteString("• /transcribe &lt;путь_или_URL&gt; — расшифровать большой файл с сервера/ссылки в <code>.md</code>\n")
+	sb.WriteString("• /split &lt;путь_или_URL&gt; [МБ] — разделить большой файл на части и отправить в Telegram\n\n")
 
 	if isAdmin {
 		sb.WriteString("<b>👑 Команды администратора:</b>\n")
