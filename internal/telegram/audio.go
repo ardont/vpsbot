@@ -1113,6 +1113,52 @@ func (b *Bot) handleTranscribeCommand(chatID, userID int64, args []string) {
 	b.runMergedAudioPipeline(chatID, userID, 0, displayName, []string{localPath}, workDir, extraCaption, wantsSplitAudioParts(extraCaption))
 }
 
+func (b *Bot) handleIncomingVideo(msg *IncomingMessage) {
+	var fileID, fileName string
+	if msg.Video != nil {
+		fileID = msg.Video.FileID
+		fileName = msg.Video.FileName
+		if fileName == "" {
+			fileName = fmt.Sprintf("video_%d.mp4", time.Now().Unix())
+		}
+	} else if msg.VideoNote != nil {
+		fileID = msg.VideoNote.FileID
+		fileName = fmt.Sprintf("videonote_%d.mp4", time.Now().Unix())
+	} else {
+		return
+	}
+
+	if !b.auth.IsAdmin(msg.From.ID) {
+		b.sendText(msg.Chat.ID, "🎥 Видео получено. Для расшифровки записей отправьте голосовое или аудиосообщение.")
+		return
+	}
+	if b.hasActiveAudioBatch(msg.Chat.ID) {
+		b.appendToAudioBatch(msg, fileID, fileName)
+		return
+	}
+	if msg.MediaGroupID != "" && b.handleIncomingMediaGroupAudio(msg, fileID, fileName) {
+		return
+	}
+
+	workDir, err := os.MkdirTemp("", "videoaudio_")
+	if err != nil {
+		b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка temp-папки: %s", html.EscapeString(err.Error())))
+		return
+	}
+	defer os.RemoveAll(workDir)
+
+	localPath := filepath.Join(workDir, filepath.Base(fileName))
+	if err := b.downloadTelegramFile(fileID, localPath); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "too big") {
+			b.sendText(msg.Chat.ID, "⚠️ <b>Видео больше 20 МБ (лимит Telegram Bot API).</b>\nЗагрузи его через FileBrowser в <code>/opt/filebrowser/</code> или скинь ссылку и запусти <code>/transcribe &lt;путь_или_URL&gt;</code>.")
+			return
+		}
+		b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка скачивания видео: %s", html.EscapeString(err.Error())))
+		return
+	}
+	b.runMergedAudioPipeline(msg.Chat.ID, msg.From.ID, msg.MessageID, fileName, []string{localPath}, workDir, msg.Caption, wantsSplitAudioParts(msg.Caption))
+}
+
 func (b *Bot) logDebugAudio(format string, args ...any) {
 	log.Printf("[Audio] "+format, args...)
 }

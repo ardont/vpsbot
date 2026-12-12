@@ -241,21 +241,27 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			botName = b.api.Self.UserName
 		}
 
-		isMentioned := botName != "" && (strings.Contains(text, "@"+botName) || strings.Contains(strings.ToLower(text), "@"+strings.ToLower(botName)))
+		caption := strings.TrimSpace(msg.Caption)
+		combined := strings.TrimSpace(text + "\n" + caption)
+		isMentioned := botName != "" && (strings.Contains(combined, "@"+botName) || strings.Contains(strings.ToLower(combined), "@"+strings.ToLower(botName)))
 		isReplyToBot := msg.ReplyToMessage != nil && msg.ReplyToMessage.From != nil && msg.ReplyToMessage.From.ID == b.api.Self.ID
-		isCmd := strings.HasPrefix(text, "/")
+		isCmd := strings.HasPrefix(text, "/") || strings.HasPrefix(caption, "/")
 
 		// Ignore group chatter not addressed to bot
 		if !isMentioned && !isReplyToBot && !isCmd {
 			return
 		}
 
-		// Clean bot username from message text
+		// Clean bot username from message text and caption
 		if botName != "" {
 			text = strings.ReplaceAll(text, "@"+botName, "")
 			text = strings.ReplaceAll(text, "@"+strings.ToLower(botName), "")
 			text = strings.TrimSpace(text)
 			msg.Text = text
+
+			caption = strings.ReplaceAll(caption, "@"+botName, "")
+			caption = strings.ReplaceAll(caption, "@"+strings.ToLower(botName), "")
+			msg.Caption = strings.TrimSpace(caption)
 		}
 
 		// Prevent restricted roles (learner/jobseeker) from leaking private context or accessing group AI
@@ -344,6 +350,12 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 	// 2b. Handle incoming Voice & Audio
 	if msg.Voice != nil || msg.Audio != nil {
 		b.handleIncomingVoice(msg)
+		return
+	}
+
+	// 2c. Handle incoming Video & VideoNote
+	if msg.Video != nil || msg.VideoNote != nil {
+		b.handleIncomingVideo(msg)
 		return
 	}
 
