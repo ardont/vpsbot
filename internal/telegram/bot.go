@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,10 +58,37 @@ type Bot struct {
 	userChatMu      sync.Mutex
 	userChats       map[int64][]map[string]string
 	userPending     map[int64]string
+	studioDir       string
+	studioMu        sync.Mutex
+	studioSessions  map[int64]*studioSession
 	lastKbSent      sync.Map // map[int64]time.Time — throttle persistent keyboard resend
 	audioMu         sync.Mutex
 	audioBatches    map[int64]*audioBatchState
 	mediaGroups     map[string]*mediaGroupBuffer
+	photoMu         sync.Mutex
+	photoBatches    map[int64]*photoBatchBuffer
+}
+
+var photoBatchDebounce = 3500 * time.Millisecond
+
+type photoBatchItem struct {
+	MessageID int
+	LocalPath string
+	Caption   string
+}
+
+type photoBatchBuffer struct {
+	ChatID       int64
+	UserID       int64
+	IsAdmin      bool
+	ActiveProj   string
+	ReplyToID    int
+	ReplyCtx     string
+	StatusMsgID  int
+	LastStatusAt time.Time
+	InFlight     int
+	Items        []photoBatchItem
+	Timer        *time.Timer
 }
 
 // New creates a new Telegram bot router.
@@ -430,6 +458,13 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 	case "📋 Задачи":
 		b.showGroupChecklist(msg.Chat.ID, 0, msg.Chat.ID)
 		return
+	case "🎨 Студия (Фото/PDF)", "🎨 Студия":
+		if !b.studioCanUse(userID) {
+			b.sendText(msg.Chat.ID, "🔒 Студия доступна авторизованным пользователям.")
+			return
+		}
+		b.showStudioHome(msg.Chat.ID, userID, 0)
+		return
 	case "⏰ Напоминания":
 		b.showGroupRemindersList(msg.Chat.ID, msg.Chat.ID)
 		return
@@ -526,7 +561,7 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 				b.sendPersistentKeyboard(msg.Chat.ID, "👋 <b>Добро пожаловать в SuperBot!</b>\nКнопки быстрого доступа (включая «🎓 Обучение») закреплены внизу экрана 👇")
 				b.sendMainMenu(msg.Chat.ID, "⚙️ <b>Интерактивные разделы:</b>")
 			} else {
-				b.sendPersistentKeyboard(msg.Chat.ID, "👋 <b>Добро пожаловать в личного ИИ-ассистента!</b>\nВы можете писать вопросы, отправлять голосовые и фото, вести чек-лист задач (`/todo`) и ставить напоминания (`/remind ЧЧ:ММ текст`).")
+				b.sendPersistentKeyboard(msg.Chat.ID, "👋 <b>Добро пожаловать в личного ИИ-ассистента!</b>\n\nВы можете писать вопросы, отправлять голосовые и фото, создавать и обсуждать <b>картинки и PDF</b> в «🎨 Студии» (<code>/studio</code>, <code>/img</code>, <code>/pdf</code>), вести чек-лист задач (<code>/todo</code>) и ставить напоминания (<code>/remind ЧЧ:ММ текст</code>).")
 			}
 
 		case "/services", "/serv":
@@ -598,21 +633,31 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 				return
 			}
 			if len(args) < 2 {
-				b.sendText(msg.Chat.ID, "Использование: <code>/setkey groq gsk_...</code> или <code>/setkey openai sk-...</code>")
+				b.sendText(msg.Chat.ID, "Использование: <code>/setkey groq gsk_...</code>, <code>/setkey openai sk-...</code> или <code>/setkey gemini AIza...</code>")
 				return
 			}
 			provider := strings.ToLower(args[0])
 			key := strings.TrimSpace(args[1])
 			if provider == "groq" {
 				os.Setenv("GROQ_API_KEY", key)
+				if b.cfg != nil {
+					b.cfg.GroqAPIKey = key
+				}
 				_ = appendOrUpdateEnv("/opt/superbot/.env", "GROQ_API_KEY", key)
 				b.sendText(msg.Chat.ID, "✅ <b>Ключ Groq API успешно сохранен!</b>\nТеперь голосовые сообщения расшифровываются автоматически через облачный Whisper (0.3с, 0% CPU на сервере).")
 			} else if provider == "openai" {
 				os.Setenv("OPENAI_API_KEY", key)
+				if b.cfg != nil {
+					b.cfg.OpenAIAPIKey = key
+				}
 				_ = appendOrUpdateEnv("/opt/superbot/.env", "OPENAI_API_KEY", key)
-				b.sendText(msg.Chat.ID, "✅ <b>Ключ OpenAI API успешно сохранен!</b>\nГолосовые сообщения будут расшифровываться через Whisper в облаке.")
+				b.sendText(msg.Chat.ID, "✅ <b>Ключ OpenAI API успешно сохранен!</b>\nТеперь доступны генерация/редактирование картинок (<code>gpt-image-1</code>) в Студии и расшифровка аудио.")
+			} else if provider == "gemini" {
+				os.Setenv("GEMINI_API_KEY", key)
+				_ = appendOrUpdateEnv("/opt/superbot/.env", "GEMINI_API_KEY", key)
+				b.sendText(msg.Chat.ID, "✅ <b>Ключ Gemini API успешно сохранен!</b>\nТеперь в Студии можно переключаться на модель генерации картинок Gemini.")
 			} else {
-				b.sendText(msg.Chat.ID, "Поддерживаемые провайдеры: <code>groq</code>, <code>openai</code>")
+				b.sendText(msg.Chat.ID, "Поддерживаемые провайдеры: <code>groq</code>, <code>openai</code>, <code>gemini</code>")
 			}
 			return
 
@@ -921,6 +966,35 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			}
 			b.sendText(msg.Chat.ID, fmt.Sprintf("✅ <b>Задача по расписанию добавлена!</b>\nПроект: <code>%s</code>\nРасписание: <code>%s</code>\nКоманда: <code>%s</code>", html.EscapeString(activeProj.Name), html.EscapeString(job.CronExpr), html.EscapeString(job.Command)))
 
+		case "/studio":
+			if !b.studioCanUse(userID) {
+				b.sendText(msg.Chat.ID, "🔒 Студия доступна авторизованным пользователям.")
+				return
+			}
+			b.showStudioHome(msg.Chat.ID, userID, 0)
+
+		case "/img", "/image":
+			if !b.studioCanUse(userID) {
+				b.sendText(msg.Chat.ID, "🔒 Генерация картинок доступна авторизованным пользователям.")
+				return
+			}
+			if len(args) == 0 {
+				b.promptUserInput(msg.Chat.ID, userID, "st_img", "🎨 <b>Напишите описание картинки:</b>\nНапример: <code>человек на электросамокате зимой в Казани</code>")
+				return
+			}
+			b.runStudioImageGenerate(msg.Chat.ID, userID, strings.Join(args, " "), "", msg.MessageID)
+
+		case "/pdf":
+			if !b.studioCanUse(userID) {
+				b.sendText(msg.Chat.ID, "🔒 Сборка PDF доступна авторизованным пользователям.")
+				return
+			}
+			if len(args) == 0 {
+				b.promptUserInput(msg.Chat.ID, userID, "st_pdf", "📄 <b>Опишите, какой PDF собрать:</b>\nСохранённые картинки из Студии вставятся автоматически.")
+				return
+			}
+			b.runStudioPDF(msg.Chat.ID, userID, strings.Join(args, " "), msg.MessageID)
+
 		case "/new", "/reset":
 			if b.auth.IsAdmin(userID) {
 				activeProj := b.projMgr.GetUserActiveProject(userID)
@@ -1051,11 +1125,16 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		return
 	}
 
-	// 3c. Handle pending interactive task/reminder prompt for non-admin users
-	if !b.auth.IsAdmin(userID) && !strings.HasPrefix(text, "/") && text != "" {
+	// 3c. Handle pending interactive prompts (tasks, reminders, studio inputs)
+	if !strings.HasPrefix(text, "/") && text != "" {
 		if b.processUserPendingInput(msg, text) {
 			return
 		}
+	}
+
+	// 3d. Handle Studio mode (reply-to-image edits & interactive discussion)
+	if b.handleStudioTextMessage(msg, text) {
+		return
 	}
 
 	// 4. Normal text query -> send to Antigravity AI Bridge with quote / reply context
@@ -1077,66 +1156,205 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 func (b *Bot) handleIncomingPhoto(msg *IncomingMessage) {
 	photos := msg.Photo
 	largest := photos[len(photos)-1]
+	isAdmin := b.auth.IsAdmin(msg.From.ID)
 
-	_ = b.sendTyping(msg.Chat.ID)
-	statusMsg, _ := b.api.Send(tgbotapi.NewMessage(msg.Chat.ID, "📸 <i>Загружаю фото и провожу OCR анализ...</i>"))
-
-	timestamp := time.Now().Unix()
 	var activeProj *projects.Project
-	if b.auth.IsAdmin(msg.From.ID) {
+	if isAdmin {
 		activeProj = b.projMgr.GetUserActiveProject(msg.From.ID)
 	}
 	var localPath string
 	if activeProj != nil {
-		localPath = filepath.Join(activeProj.Path, fmt.Sprintf("photo_%d.jpg", timestamp))
+		localPath = filepath.Join(activeProj.Path, fmt.Sprintf("photo_%d_m%d.jpg", time.Now().UnixNano(), msg.MessageID))
 	} else {
-		localPath = fmt.Sprintf("/tmp/user_upload_%d.jpg", timestamp)
-	}
-	if !b.auth.IsAdmin(msg.From.ID) {
-		defer os.Remove(localPath)
+		localPath = fmt.Sprintf("/tmp/user_upload_%d_m%d.jpg", time.Now().UnixNano(), msg.MessageID)
 	}
 
-	if err := b.downloadTelegramFile(largest.FileID, localPath); err != nil {
-		if statusMsg.MessageID > 0 {
-			_, _ = b.api.Request(tgbotapi.NewDeleteMessage(msg.Chat.ID, statusMsg.MessageID))
+	b.photoMu.Lock()
+	if b.photoBatches == nil {
+		b.photoBatches = make(map[int64]*photoBatchBuffer)
+	}
+	grp, exists := b.photoBatches[msg.Chat.ID]
+	if !exists {
+		_ = b.sendTyping(msg.Chat.ID)
+		statusMsg, _ := b.api.Send(tgbotapi.NewMessage(msg.Chat.ID, "📸 <i>Загружаю фото...</i>"))
+		projName := ""
+		if activeProj != nil {
+			projName = activeProj.Name
 		}
-		b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка сохранения фото: %s", html.EscapeString(err.Error())))
+		replyCtx := ""
+		if b.api != nil && b.api.Self.UserName != "" {
+			replyCtx = getReplyContextSnippet(msg, b.api.Self.UserName)
+		}
+		grp = &photoBatchBuffer{
+			ChatID:       msg.Chat.ID,
+			UserID:       msg.From.ID,
+			IsAdmin:      isAdmin,
+			ActiveProj:   projName,
+			ReplyToID:    msg.MessageID,
+			ReplyCtx:     replyCtx,
+			StatusMsgID:  statusMsg.MessageID,
+			LastStatusAt: time.Now(),
+		}
+		b.photoBatches[msg.Chat.ID] = grp
+	}
+	if grp.Timer != nil {
+		grp.Timer.Stop()
+		grp.Timer = nil
+	}
+	grp.InFlight++
+	b.photoMu.Unlock()
+
+	dlErr := b.downloadTelegramFile(largest.FileID, localPath)
+
+	b.photoMu.Lock()
+	defer b.photoMu.Unlock()
+	grp, exists = b.photoBatches[msg.Chat.ID]
+	if !exists {
+		return
+	}
+	grp.InFlight--
+
+	if dlErr != nil {
+		b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка сохранения фото: %s", html.EscapeString(dlErr.Error())))
+	} else {
+		grp.Items = append(grp.Items, photoBatchItem{
+			MessageID: msg.MessageID,
+			LocalPath: localPath,
+			Caption:   strings.TrimSpace(msg.Caption),
+		})
+		if msg.MessageID < grp.ReplyToID || grp.ReplyToID == 0 {
+			grp.ReplyToID = msg.MessageID
+		}
+		if grp.StatusMsgID > 0 && time.Since(grp.LastStatusAt) >= 1500*time.Millisecond {
+			grp.LastStatusAt = time.Now()
+			txt := fmt.Sprintf("📸 <i>Получено фото: %d (жду ещё немного, если пересылаешь пачку)...</i>", len(grp.Items))
+			edit := tgbotapi.NewEditMessageText(msg.Chat.ID, grp.StatusMsgID, txt)
+			edit.ParseMode = "HTML"
+			_, _ = b.api.Send(edit)
+		}
+	}
+
+	if grp.InFlight <= 0 {
+		chatID := msg.Chat.ID
+		grp.Timer = time.AfterFunc(photoBatchDebounce, func() {
+			b.flushPhotoBatch(chatID)
+		})
+	}
+}
+
+func (b *Bot) flushPhotoBatch(chatID int64) {
+	b.photoMu.Lock()
+	grp, ok := b.photoBatches[chatID]
+	if !ok {
+		b.photoMu.Unlock()
+		return
+	}
+	if grp.InFlight > 0 {
+		b.photoMu.Unlock()
+		return
+	}
+	delete(b.photoBatches, chatID)
+	b.photoMu.Unlock()
+
+	if grp.StatusMsgID > 0 {
+		_, _ = b.api.Request(tgbotapi.NewDeleteMessage(grp.ChatID, grp.StatusMsgID))
+	}
+	if len(grp.Items) == 0 {
 		return
 	}
 
-	// Run OCR via Tesseract
-	ocrBytes, _ := exec.Command("tesseract", localPath, "stdout", "-l", "rus+eng", "--oem", "1").Output()
-	ocrText := strings.TrimSpace(string(ocrBytes))
+	if !grp.IsAdmin {
+		defer func() {
+			for _, it := range grp.Items {
+				_ = os.Remove(it.LocalPath)
+			}
+		}()
+	}
 
-	caption := strings.TrimSpace(msg.Caption)
-	if caption == "" {
-		caption = "Что видно на этом изображении? Проанализируй текст и детали."
+	sort.Slice(grp.Items, func(i, j int) bool {
+		if grp.Items[i].MessageID != grp.Items[j].MessageID {
+			return grp.Items[i].MessageID < grp.Items[j].MessageID
+		}
+		return grp.Items[i].LocalPath < grp.Items[j].LocalPath
+	})
+
+	var captions []string
+	for _, it := range grp.Items {
+		if it.Caption != "" {
+			captions = append(captions, it.Caption)
+		}
+	}
+
+	lowCapAll := strings.ToLower(strings.Join(captions, " "))
+	wantsStudio := b.isStudioActive(grp.UserID) ||
+		strings.Contains(lowCapAll, "студ") ||
+		strings.Contains(lowCapAll, "pdf") ||
+		strings.Contains(lowCapAll, "пдф") ||
+		strings.Contains(lowCapAll, "отредакт") ||
+		strings.Contains(lowCapAll, "измен") ||
+		strings.Contains(lowCapAll, "перерису") ||
+		strings.Contains(lowCapAll, "встав")
+	if b.studioCanUse(grp.UserID) && wantsStudio {
+		b.saveStudioPhotoAssets(grp.ChatID, grp.UserID, grp.Items, grp.ReplyToID)
+		return
 	}
 
 	var prompt strings.Builder
-	if replyCtx := getReplyContextSnippet(msg, b.api.Self.UserName); replyCtx != "" {
-		prompt.WriteString(replyCtx)
+	if grp.ReplyCtx != "" {
+		prompt.WriteString(grp.ReplyCtx)
 		prompt.WriteString("\n\n")
 	}
-	if b.auth.IsAdmin(msg.From.ID) {
-		if activeProj != nil {
-			prompt.WriteString(fmt.Sprintf("Пользователь загрузил изображение в проект '%s' (сохранено в '%s').\n", activeProj.Name, localPath))
-		} else {
-			prompt.WriteString(fmt.Sprintf("Пользователь прислал изображение (сохранено на сервере в '%s').\n", localPath))
+
+	if len(grp.Items) == 1 {
+		only := grp.Items[0]
+		ocrBytes, _ := exec.Command("tesseract", only.LocalPath, "stdout", "-l", "rus+eng", "--oem", "1").Output()
+		ocrText := strings.TrimSpace(string(ocrBytes))
+		caption := only.Caption
+		if caption == "" {
+			caption = "Что видно на этом изображении? Проанализируй текст и детали."
 		}
+		if grp.IsAdmin {
+			if grp.ActiveProj != "" {
+				prompt.WriteString(fmt.Sprintf("Пользователь загрузил изображение в проект '%s' (сохранено в '%s').\n", grp.ActiveProj, only.LocalPath))
+			} else {
+				prompt.WriteString(fmt.Sprintf("Пользователь прислал изображение (сохранено на сервере в '%s').\n", only.LocalPath))
+			}
+		}
+		if ocrText != "" {
+			prompt.WriteString(fmt.Sprintf("Распознанный текст на изображении (Tesseract OCR):\n\"\"\"\n%s\n\"\"\"\n\n", ocrText))
+		} else if !grp.IsAdmin {
+			prompt.WriteString("На присланном изображении текст (OCR) не обнаружен.\n\n")
+		}
+		prompt.WriteString(fmt.Sprintf("Вопрос / задание пользователя: %s", caption))
+	} else {
+		caption := strings.Join(captions, "\n")
+		if caption == "" {
+			caption = fmt.Sprintf("Пользователь прислал %d фото подряд. Прочитай и объедини содержимое всех изображений по порядку.", len(grp.Items))
+		}
+		if grp.IsAdmin {
+			if grp.ActiveProj != "" {
+				prompt.WriteString(fmt.Sprintf("Пользователь загрузил серию из %d изображений в проект '%s' (сохранены на сервере в точном порядке):\n", len(grp.Items), grp.ActiveProj))
+			} else {
+				prompt.WriteString(fmt.Sprintf("Пользователь прислал серию из %d изображений (сохранены на сервере в точном порядке):\n", len(grp.Items)))
+			}
+			for i, it := range grp.Items {
+				prompt.WriteString(fmt.Sprintf("%d. %s\n", i+1, it.LocalPath))
+			}
+			prompt.WriteString("\n")
+		}
+		// Run quick OCR only for small batches (<= 5 photos) so 40+ photos don't stall 1-vCPU box; Antigravity reads images directly.
+		if len(grp.Items) <= 5 {
+			for i, it := range grp.Items {
+				ocrBytes, _ := exec.Command("tesseract", it.LocalPath, "stdout", "-l", "rus+eng", "--oem", "1").Output()
+				if ocrText := strings.TrimSpace(string(ocrBytes)); ocrText != "" {
+					prompt.WriteString(fmt.Sprintf("OCR фото #%d:\n\"\"\"\n%s\n\"\"\"\n\n", i+1, ocrText))
+				}
+			}
+		}
+		prompt.WriteString(fmt.Sprintf("Вопрос / задание пользователя: %s", caption))
 	}
-	if ocrText != "" {
-		prompt.WriteString(fmt.Sprintf("Распознанный текст на изображении (Tesseract OCR):\n\"\"\"\n%s\n\"\"\"\n\n", ocrText))
-	} else if !b.auth.IsAdmin(msg.From.ID) {
-		prompt.WriteString("На присланном изображении текст (OCR) не обнаружен.\n\n")
-	}
-	prompt.WriteString(fmt.Sprintf("Вопрос / задание пользователя: %s", caption))
 
-	if statusMsg.MessageID > 0 {
-		_, _ = b.api.Request(tgbotapi.NewDeleteMessage(msg.Chat.ID, statusMsg.MessageID))
-	}
-
-	b.handleAIQuery(msg.Chat.ID, msg.From.ID, prompt.String(), msg.MessageID)
+	b.handleAIQuery(grp.ChatID, grp.UserID, prompt.String(), grp.ReplyToID)
 }
 
 func (b *Bot) handleIncomingDocument(msg *IncomingMessage) {
@@ -1455,6 +1673,10 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 
 	if !b.auth.IsAuthorized(userID) {
 		b.sendText(chatID, "🔒 Доступ запрещен.")
+		return
+	}
+
+	if b.handleStudioCallback(cb, answerCb) {
 		return
 	}
 
@@ -2045,6 +2267,9 @@ func (b *Bot) syncRoleCommands(chatID, userID int64) {
 		cmds = []tgbotapi.BotCommand{
 			{Command: "start", Description: "Главное меню SuperBot"},
 			{Command: "menu", Description: "Интерактивные разделы и клавиатура"},
+			{Command: "studio", Description: "Студия картинок и PDF"},
+			{Command: "img", Description: "Сгенерировать картинку"},
+			{Command: "pdf", Description: "Собрать PDF с картинками"},
 			{Command: "learn", Description: "Учебный режим Antigravity Learning"},
 			{Command: "dashboard", Description: "Открыть DS Learning Hub"},
 			{Command: "hub_assign", Description: "Назначить Issue участнику Hub"},
@@ -2054,6 +2279,9 @@ func (b *Bot) syncRoleCommands(chatID, userID int64) {
 	} else {
 		cmds = []tgbotapi.BotCommand{
 			{Command: "start", Description: "Меню ИИ-ассистента"},
+			{Command: "studio", Description: "Студия: картинки и PDF"},
+			{Command: "img", Description: "Создать картинку (/img описание)"},
+			{Command: "pdf", Description: "Собрать PDF с картинками"},
 			{Command: "todo", Description: "Список задач"},
 			{Command: "addtask", Description: "Добавить задачу"},
 			{Command: "remind", Description: "Напоминание (/remind 19:00 текст)"},
@@ -2110,16 +2338,19 @@ func (b *Bot) getJobseekerKeyboard() tgbotapi.ReplyKeyboardMarkup {
 func (b *Bot) getDefaultPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
 	keyboard := tgbotapi.NewReplyKeyboard(
 		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("🎨 Студия (Фото/PDF)"),
 			tgbotapi.NewKeyboardButton("📋 Задачи"),
-			tgbotapi.NewKeyboardButton("⏰ Напоминания"),
 		),
 		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("⏰ Напоминания"),
 			tgbotapi.NewKeyboardButton("🔄 Новый диалог"),
+		),
+		tgbotapi.NewKeyboardButtonRow(
 			tgbotapi.NewKeyboardButton("❓ Помощь"),
 		),
 	)
 	keyboard.ResizeKeyboard = true
-	keyboard.InputFieldPlaceholder = "Напишите вопрос, отправьте голос или фото..."
+	keyboard.InputFieldPlaceholder = "Напишите вопрос, /img или отправьте фото..."
 	return keyboard
 }
 
@@ -2889,6 +3120,10 @@ func (b *Bot) replyHelp(chatID, userID int64) {
 	var sb strings.Builder
 	if !isAdmin {
 		sb.WriteString("<b>🤖 Личный ИИ-ассистент</b>\n\n")
+		sb.WriteString("<b>🎨 Студия картинок и PDF:</b>\n")
+		sb.WriteString("• /studio — Открыть Студию (обсуждение, генерация, галерея)\n")
+		sb.WriteString("• /img &lt;описание&gt; — Создать картинку (можно править реплаем)\n")
+		sb.WriteString("• /pdf &lt;тема&gt; — Сверстать PDF с вашими картинками\n\n")
 		sb.WriteString("<b>📋 Задачи и напоминания:</b>\n")
 		sb.WriteString("• /todo — Список задач\n")
 		sb.WriteString("• /addtask &lt;текст&gt; — Добавить задачу\n")
@@ -3004,7 +3239,57 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 	var lastEdit time.Time
 	var editMu sync.Mutex
 
-	// Keep typing indicator active and live timer ticking while waiting
+	renderLiveSteps := func(curSteps []liveStep) string {
+		elapsed := time.Since(startTime).Round(time.Second)
+		if len(curSteps) == 0 {
+			return fmt.Sprintf("⏳ <i>Думаю и выполняю задачу... (%dс)</i>", int(elapsed.Seconds()))
+		}
+		var sb strings.Builder
+		sb.WriteString(fmt.Sprintf("🧠 <b>Antigravity выполняет задачу</b> ⏱ <i>(%s)</i>:\n\n", elapsed))
+
+		const maxVisible = 4
+		startIdx := 0
+		if len(curSteps) > maxVisible {
+			startIdx = len(curSteps) - maxVisible
+			sb.WriteString(fmt.Sprintf("<i>... выполнено предыдущих шагов: %d</i>\n\n", startIdx))
+		}
+
+		for i := startIdx; i < len(curSteps); i++ {
+			st := curSteps[i]
+			isCurrent := (i == len(curSteps)-1)
+			if isCurrent {
+				sb.WriteString(fmt.Sprintf("⚡ <b>%s</b>\n", html.EscapeString(st.Summary)))
+				if st.Detail != "" {
+					d := st.Detail
+					if len(d) > 50 {
+						d = d[:47] + "..."
+					}
+					sb.WriteString(fmt.Sprintf("   └ <code>%s</code>\n", html.EscapeString(d)))
+				}
+				if st.Output != "" {
+					outSnippet := st.Output
+					if len(outSnippet) > 60 {
+						outSnippet = outSnippet[:57] + "..."
+					}
+					sb.WriteString(fmt.Sprintf("   └ <i>%s</i>\n", html.EscapeString(outSnippet)))
+				}
+			} else {
+				sb.WriteString(fmt.Sprintf("• ✅ <i>%s</i>\n", html.EscapeString(st.Summary)))
+				if st.Detail != "" {
+					d := st.Detail
+					if len(d) > 40 {
+						d = d[:37] + "..."
+					}
+					sb.WriteString(fmt.Sprintf("   └ <code>%s</code>\n", html.EscapeString(d)))
+				}
+			}
+		}
+
+		sb.WriteString(fmt.Sprintf("\n⏱ <i>В работе: %s (выполняется...)</i>", elapsed))
+		return sb.String()
+	}
+
+	// Keep typing indicator active and live timer ticking continuously while waiting
 	stopTyping := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(3 * time.Second)
@@ -3016,9 +3301,8 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 			case <-ticker.C:
 				_ = b.sendTyping(chatID)
 				editMu.Lock()
-				if len(steps) == 0 && waitMsgID > 0 && time.Since(lastEdit) >= 3*time.Second {
-					elapsedSec := int(time.Since(startTime).Seconds())
-					waitText := fmt.Sprintf("⏳ <i>Думаю и выполняю задачу... (%dс)</i>", elapsedSec)
+				if waitMsgID > 0 && time.Since(lastEdit) >= 3*time.Second {
+					waitText := renderLiveSteps(steps)
 					edit := tgbotapi.NewEditMessageText(chatID, waitMsgID, waitText)
 					edit.ParseMode = "HTML"
 					lastEdit = time.Now()
@@ -3060,51 +3344,7 @@ func (b *Bot) handleAIQuery(chatID, userID int64, prompt string, replyToMsgID in
 		}
 		lastEdit = time.Now()
 
-		elapsed := time.Since(startTime).Round(time.Second)
-		var sb strings.Builder
-		sb.WriteString(fmt.Sprintf("🧠 <b>Antigravity выполняет задачу</b> ⏱ <i>(%s)</i>:\n\n", elapsed))
-
-		const maxVisible = 4
-		startIdx := 0
-		if len(steps) > maxVisible {
-			startIdx = len(steps) - maxVisible
-			sb.WriteString(fmt.Sprintf("<i>... выполнено предыдущих шагов: %d</i>\n\n", startIdx))
-		}
-
-		for i := startIdx; i < len(steps); i++ {
-			st := steps[i]
-			isCurrent := (i == len(steps)-1)
-			if isCurrent {
-				sb.WriteString(fmt.Sprintf("⚡ <b>%s</b>\n", html.EscapeString(st.Summary)))
-				if st.Detail != "" {
-					d := st.Detail
-					if len(d) > 50 {
-						d = d[:47] + "..."
-					}
-					sb.WriteString(fmt.Sprintf("   └ <code>%s</code>\n", html.EscapeString(d)))
-				}
-				if st.Output != "" {
-					outSnippet := st.Output
-					if len(outSnippet) > 60 {
-						outSnippet = outSnippet[:57] + "..."
-					}
-					sb.WriteString(fmt.Sprintf("   └ <i>%s</i>\n", html.EscapeString(outSnippet)))
-				}
-			} else {
-				sb.WriteString(fmt.Sprintf("• ✅ <i>%s</i>\n", html.EscapeString(st.Summary)))
-				if st.Detail != "" {
-					d := st.Detail
-					if len(d) > 40 {
-						d = d[:37] + "..."
-					}
-					sb.WriteString(fmt.Sprintf("   └ <code>%s</code>\n", html.EscapeString(d)))
-				}
-			}
-		}
-
-		sb.WriteString(fmt.Sprintf("\n⏱ <i>В работе: %s (выполняется...)</i>", elapsed))
-
-		edit := tgbotapi.NewEditMessageText(chatID, waitMsgID, sb.String())
+		edit := tgbotapi.NewEditMessageText(chatID, waitMsgID, renderLiveSteps(steps))
 		edit.ParseMode = "HTML"
 		_, _ = b.api.Send(edit)
 	}
@@ -3400,6 +3640,10 @@ func (b *Bot) processUserPendingInput(msg *IncomingMessage, text string) bool {
 		return false
 	}
 
+	if b.processStudioPendingInput(msg, kind, text) {
+		return true
+	}
+
 	switch kind {
 	case "addtask":
 		author := msg.From.FirstName
@@ -3488,7 +3732,7 @@ func (b *Bot) handleUserChatAI(chatID, userID int64, prompt string, replyToMsgID
 			"role": "system",
 			"content": "Ты — дружелюбный и полезный личный ИИ-ассистент в Telegram. " +
 				"У тебя НЕТ доступа к серверу VPS, файловой системе, терминалу, VPN и почте администратора — если пользователь спрашивает про сервер, почту или админ-функции, вежливо скажи, что эти данные доступны только администратору. " +
-				"У пользователя есть личный чек-лист задач (/todo, /addtask, кнопка «📋 Задачи») и ежедневные напоминания (/remind ЧЧ:ММ текст, кнопка «⏰ Напоминания»). " +
+				"У пользователя есть личный чек-лист задач (/todo, /addtask, кнопка «📋 Задачи»), ежедневные напоминания (/remind ЧЧ:ММ текст, кнопка «⏰ Напоминания») и «🎨 Студия (Фото/PDF)» (/studio, /img, /pdf) для создания/редактирования картинок и сборки красивых PDF. Если пользователь просит нарисовать картинку или сделать PDF, подскажи команду /img, /pdf или кнопку «🎨 Студия (Фото/PDF)». " +
 				tasksNote + " Помогай с планами/roadmap, учёбой, разбором фото/текста, задачами и любыми вопросами. Пиши кратко и понятно на русском.",
 		},
 	}
