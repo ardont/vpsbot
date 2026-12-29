@@ -34,6 +34,12 @@ func (b *Bot) accessCommand(msg *IncomingMessage, cmd string, args []string) {
 	case "/models":
 		if len(args) == 0 {
 			info := fmt.Sprintf("Ваш доступ к изображениям: <b>%s</b>\nOpenAI (%s) %s · Gemini %s\n/studio — выбрать модель, /img — создать изображение.", html.EscapeString(b.auth.ImageAccess(id)), html.EscapeString(imageModel()), keyStatus(b.getOpenAIKey()), keyStatus(b.getGeminiKey()))
+			if !owner {
+				info += "\n\n<b>Ваши инструменты</b>"
+				for _, f := range toolsList {
+					info += "\n" + mark(b.auth.Allows(id, f.key)) + f.label
+				}
+			}
 			if owner {
 				info += "\n\n<code>/models ID openai</code> — только OpenAI\n<code>/models ID gemini</code> — только Gemini\n<code>/models ID both</code> — обе\n<code>/models ID off</code> — отключить\n<code>/models ID</code> — проверить"
 			}
@@ -46,6 +52,7 @@ func (b *Bot) accessCommand(msg *IncomingMessage, cmd string, args []string) {
 			return
 		}
 		if len(args) == 2 {
+			b.approval.invalidate()
 			if err = b.auth.SetImageAccess(id, target, args[1]); err != nil {
 				b.sendText(id, "Не удалось изменить доступ. Проверьте ID, роль и режим в /models.")
 				return
@@ -59,6 +66,20 @@ func (b *Bot) accessCommand(msg *IncomingMessage, cmd string, args []string) {
 		}
 		b.sendText(id, b.deploy.command(args))
 	case "/rdp":
+		if owner && len(args) > 0 && (args[0] == "close" || args[0] == "revoke") {
+			b.approval.invalidate()
+		}
+		if owner && len(args) == 2 && args[0] == "control" {
+			target, err := strconv.ParseInt(args[1], 10, 64)
+			if err == nil && target > 0 {
+				b.askOwner(id, 0, panelAction{"guest", "control", target}, fmt.Sprintf("<code>%d</code>\n", target)+screenWarning("control"))
+				return
+			}
+		}
+		if owner && len(args) == 2 && args[0] == "link" && args[1] == "control" {
+			b.askOwner(id, 0, panelAction{"link", "control", id}, screenWarning("control"))
+			return
+		}
 		b.desktopCommand(id, owner, args)
 	}
 }
@@ -125,6 +146,22 @@ func (d *deployment) run(dir string, args []string) string {
 		return "Запуск отменён или код устарел. Список /deploy"
 	}
 	d.code = ""
+	return d.executeLocked(dir)
+}
+
+// confirmed is called only after consuming an owner-only, single-use approval.
+func (d *deployment) confirmed(recipe string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.running || machineRecipes[recipe] == "" {
+		return "Сценарий недоступен или машина занята."
+	}
+	d.recipe = recipe
+	d.code = ""
+	return d.executeLocked(deployDir)
+}
+
+func (d *deployment) executeLocked(dir string) string {
 	path := filepath.Join(dir, d.recipe)
 	file, err := os.Lstat(path)
 	if err != nil || !file.Mode().IsRegular() || file.Mode().Perm()&0122 != 0100 {

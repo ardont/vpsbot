@@ -57,6 +57,17 @@ func (d *desktopAccess) revoke(id int64) {
 	}
 }
 
+func (d *desktopAccess) revokeAll() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for id, g := range d.grants {
+		if g.cancel != nil {
+			g.cancel()
+		}
+		delete(d.grants, id)
+	}
+}
+
 func (d *desktopAccess) invite(id int64, mode string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -138,6 +149,11 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 	d := &b.desktops
 	// The owner can also hand one temporary bearer link to a trusted person
 	// without registering a Telegram account. It uses the owner's own slot.
+	if owner && len(args) == 1 && args[0] == "close" {
+		d.revokeAll()
+		b.sendText(id, "Все приглашения и сеансы закрыты.")
+		return
+	}
 	if owner && len(args) == 2 && args[0] == "link" {
 		if !d.invite(id, args[1]) {
 			b.sendText(id, "Проверьте режим и состояние /rdp.")
@@ -195,7 +211,7 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 		b.sendText(id, "Активного приглашения нет. Попросите владельца предоставить доступ по вашему Telegram ID.")
 		return
 	}
-	b.sendText(id, "<b>Общий рабочий стол</b>\nГость увидит ваши открытые окна. Управление даёт доступ к файлам и терминалу agent. Выдавайте его только доверенным людям.\n\n<code>/rdp view ID</code> — просмотр\n<code>/rdp control ID</code> — управление\n<code>/rdp link view</code> или <code>/rdp link control</code> — одноразовая ссылка для передачи гостю\n<code>/rdp revoke ID</code> — закрыть доступ\n<code>/rdp list</code> — состояние\n\n"+d.list())
+	b.sendText(id, "<b>Общий рабочий стол</b>\nГость увидит ваши открытые окна. Управление даёт доступ к файлам и терминалу agent. Выдавайте его только доверенным людям.\n\n<code>/rdp view ID</code> — просмотр\n<code>/rdp control ID</code> — управление\n<code>/rdp link view</code> или <code>/rdp link control</code> — одноразовая ссылка для передачи гостю\n<code>/rdp revoke ID</code> — закрыть доступ\n<code>/rdp list</code> — состояние\n<code>/rdp close</code> — закрыть всем\n\n"+d.list())
 }
 
 func (b *Bot) startDesktop(ctx context.Context) {
@@ -225,6 +241,8 @@ func (b *Bot) startDesktop(ctx context.Context) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline'; connect-src 'self' wss://"+u.Host+"; img-src 'self' blob: data:; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")

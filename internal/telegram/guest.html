@@ -4,53 +4,110 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Карита · Общий рабочий стол</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#0b1521;color:#eef6fa;font:16px/1.5 system-ui;display:flex;flex-direction:column;height:100dvh}
-header{padding:14px 4vw;border-bottom:1px solid #244150;color:#98e9d4;display:flex;gap:18px;align-items:center}
-button{color:#082823;background:#74e6c6;border:none;border-radius:10px;font:inherit;padding:.65rem 1.3rem;cursor:pointer}
-header button{margin-left:auto;font-size:14px}main{margin:auto;max-width:31rem;padding:2rem}p{color:#bed1dc}
-#desk{flex:1;min-height:0}h1{line-height:1.2;font-size:clamp(24px,6vw,36px)}[hidden]{display:none}
+*{box-sizing:border-box}
+:root{color-scheme:dark;font:16px/1.55 system-ui,sans-serif;--mint:#83efd0}
+body{margin:0;color:#f5fbff;background:radial-gradient(ellipse at 50% 30%,#152e40,transparent 65%),#09121e;display:flex;flex-direction:column;height:100dvh}
+header{display:flex;gap:14px;align-items:center;padding:14px 4vw;border-bottom:1px solid #ffffff15;background:#09121ed4}
+header strong{font-size:19px;letter-spacing:-.03em}
+header svg{width:30px}
+#state{margin-left:auto;font-size:14px;color:#acc3d6}
+#clock{font-variant-numeric:tabular-nums;color:var(--mint)}
+main{margin:auto;padding:2rem 1.25rem 3.5rem;width:min(100%,32rem);text-align:center}
+.scene{width:min(100%,300px);display:block;margin:auto}
+h1{font-size:clamp(23px,5.6vw,35px);letter-spacing:-.04em;margin:.9rem 0 .65rem;line-height:1.2}
+p{color:#c3d3e2;margin:0 auto 1.4rem;max-width:24rem}
+code{color:var(--mint);font-size:1em}
+.note{display:flex;justify-content:center;align-items:center;gap:12px;color:#a8bed2;font-size:13px}
+.note span{opacity:.5}
+button{color:#092820;background:var(--mint);border:0;border-radius:12px;padding:13px 22px;cursor:pointer;font:600 16px system-ui}
+button:hover{filter:brightness(1.09)}
+button:focus-visible{outline:3px solid white;outline-offset:4px}
+#join{margin:0 0 1.5rem;width:min(100%,22rem)}
+#exit{background:#ffdfdb;color:#631c19;font-size:14px;padding:8px 13px}
+#desk{flex:1;min-height:0;background:#03070c}
+[hidden]{display:none!important}
+@media(max-width:540px){header{gap:9px;padding:12px}#state{font-size:12px}header.live strong{display:none}.note{gap:7px;font-size:12px}}
+@media(max-height:560px){main{padding:1rem}.scene{display:none}}
 </style>
-<header><strong>Карита</strong><span id="state">Гостевой вход</span><button hidden id="exit">Завершить</button></header>
-<main><h1>Общий рабочий стол</h1>
-<p id="info">Получите одноразовую ссылку в личном чате с Каритой по команде /rdp.</p>
-<button hidden id="join">Подключиться</button></main>
+<header>
+<svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="10" fill="#83efd0"/><path d="M10 8v16m13-16-12 9m5-4 7 11" fill="none" stroke="#092934" stroke-width="3" stroke-linecap="round"/></svg>
+<strong>Карита</strong><span id="state" role="status">Гостевой вход</span>
+<span hidden id="clock"></span><button hidden id="exit">Выйти</button></header>
+<main>
+<svg class="scene" viewBox="0 0 300 154" fill="none" aria-hidden="true">
+<defs>
+<linearGradient id="sky" x2="0.35" y2="1"><stop stop-color="#253f76"/><stop offset="1" stop-color="#80e4db"/></linearGradient>
+<clipPath id="screen"><rect x="64" y="12" width="172" height="108" rx="9"/></clipPath>
+</defs>
+<g stroke="#86c7d7" opacity=".58"><path d="M38 43v14m-7-7h14m211-30v10m-5-5h10M48 127v10m-5-5h10m94-10v18m6-18v18m-30 2h54"/><rect x="58" y="6" width="184" height="120" rx="14"/></g>
+<g clip-path="url(#screen)"><path fill="url(#sky)" d="M64 12h172v108H64z"/><circle cx="181" cy="50" r="17" fill="#fff6d0"/>
+<path d="M60 99 104 48l19 22 13-11 38 41 45-46 22 28v40H60" fill="#30557b"/>
+<path d="m60 76 41 14 60-19 25 13 55-17v59H60" fill="#193e5b"/>
+<path d="M63 93q36-5 72 6t103-14v38H63" fill="#122d46"/>
+<path stroke="#74d2cb" opacity=".7" d="M93 100h27m29 7h31m-51 4h12m40-10h16"/>
+</g>
+<path d="m210 88 53 24-22 6-10 21z" fill="#83efd0" stroke="#102c3c" stroke-width="4" stroke-linejoin="round"/>
+</svg>
+<h1>Общий рабочий стол</h1>
+<p id="info" aria-live="polite">Попросите владельца пригласить вас. Затем отправьте <code>/rdp</code> Карите в личном чате и откройте полученную ссылку.</p>
+<button hidden id="join">Подключиться →</button>
+<div class="note">Один вход <span>•</span> 5 минут на вход <span>•</span> Сеанс до 15 минут</div>
+</main>
 <div hidden id="desk"></div>
 <script type="module">
 const el=id=>document.getElementById(id)
-const token=location.hash.slice(1)
+let token=location.hash.slice(1)
 history.replaceState(null,'','/')
 const main=document.querySelector('main')
+const header=document.querySelector('header')
 if(/^[a-f0-9]{48}$/.test(token)){
- el('info').textContent='Другие участники видят этот экран. Не вводите личные данные. Ссылка действует один раз, сеанс длится до 15 минут.'
+ el('info').textContent='Этот экран видят и другие участники. Не вводите личные данные. После выхода понадобится новая ссылка.'
  el('join').hidden=false
 }
 el('join').onclick=async()=>{
  el('join').hidden=true
  el('info').textContent='Подключаемся к машине…'
+ let interval,sock,finished=false
  const end=()=>{
+  if(finished)return
+  finished=true
+  clearInterval(interval)
+  if(sock)sock.close()
   main.hidden=false
-  el('desk').hidden=el('exit').hidden=true
+  header.classList.remove('live')
+  el('clock').hidden=el('desk').hidden=el('exit').hidden=true
   el('desk').replaceChildren()
   el('state').textContent='Нет подключения'
-  el('info').textContent='Сеанс завершён или машина недоступна. Для нового входа запросите приглашение у владельца.'
+  el('info').textContent='Сеанс завершён или ссылка недействительна. Для нового входа попросите владельца пригласить вас ещё раз.'
  }
  try{
   const {default:RFB}=await import('/core/rfb.js')
-  const sock=new WebSocket('wss://'+location.host+'/session')
+  sock=new WebSocket('wss://'+location.host+'/session')
   sock.binaryType='arraybuffer'
-  sock.onopen=()=>sock.send(token)
+  sock.onopen=()=>{sock.send(token);token=''}
   sock.onclose=end
   sock.onmessage=({data})=>{
-   if(!['view','control'].includes(data)){sock.close();return}
+   if(!['view','control'].includes(data)){end();return}
    sock.onmessage=null
-   main.hidden=true
-   el('desk').hidden=el('exit').hidden=false
-   const rfb=new RFB(el('desk'),sock)
-   rfb.scaleViewport=true
-   rfb.viewOnly=data==='view'
-   el('state').textContent=rfb.viewOnly?'Только просмотр':'Совместное управление'
-   rfb.addEventListener('disconnect',end)
-   el('exit').onclick=()=>rfb.disconnect()
+   try{
+    main.hidden=true
+    header.classList.add('live')
+    el('clock').hidden=el('desk').hidden=el('exit').hidden=false
+    const rfb=new RFB(el('desk'),sock)
+    rfb.scaleViewport=true
+    rfb.viewOnly=data==='view'
+    el('state').textContent=rfb.viewOnly?'Только просмотр':'Управление'
+    const until=Date.now()+900000
+    const tick=()=>{
+     const left=Math.max(0,Math.ceil((until-Date.now())/1000))
+     el('clock').textContent=Math.floor(left/60)+':'+String(left%60).padStart(2,'0')
+     if(left===0)end()
+    }
+    tick()
+    interval=setInterval(tick,1000)
+    rfb.addEventListener('disconnect',end)
+    el('exit').onclick=()=>{rfb.disconnect();end()}
+   }catch{end()}
   }
  }catch{end()}
 }

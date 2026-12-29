@@ -49,6 +49,7 @@ type studioTurn struct {
 }
 
 type studioSession struct {
+	invalid        bool
 	UserID         int64         `json:"user_id"`
 	Active         bool          `json:"active"`
 	Model          string        `json:"model"`
@@ -97,11 +98,13 @@ func (b *Bot) loadStudioSession(userID int64) *studioSession {
 	}
 	statePath := filepath.Join(b.studioUserDir(userID), "state.json")
 	if data, err := os.ReadFile(statePath); err == nil {
-		_ = json.Unmarshal(data, s)
+		if json.Unmarshal(data, s) != nil {
+			s = &studioSession{invalid: true}
+		}
+	} else if !os.IsNotExist(err) {
+		s.invalid = true
 	}
-	if s.UserID == 0 {
-		s.UserID = userID
-	}
+	s.UserID = userID
 	if s.Model != studioModelOpenAI && s.Model != studioModelGemini {
 		s.Model = studioModelOpenAI
 	}
@@ -110,7 +113,7 @@ func (b *Bot) loadStudioSession(userID int64) *studioSession {
 }
 
 func (b *Bot) saveStudioSession(s *studioSession) {
-	if s == nil {
+	if s == nil || s.invalid {
 		return
 	}
 	userDir := b.studioUserDir(s.UserID)
@@ -125,7 +128,7 @@ func (b *Bot) saveStudioSession(s *studioSession) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(filepath.Join(userDir, "state.json"), data, 0o600)
+	_ = saveToolState(filepath.Join(userDir, "state.json"), data)
 }
 
 func (b *Bot) getOpenAIKey() string {
@@ -163,7 +166,7 @@ func (b *Bot) studioCanUse(userID int64) bool {
 }
 
 func (b *Bot) isStudioActive(userID int64) bool {
-	if !b.studioCanUse(userID) {
+	if !b.auth.Allows(userID, "studio") {
 		return false
 	}
 	s := b.loadStudioSession(userID)
@@ -188,7 +191,16 @@ func (b *Bot) studioModelLabel(model string) string {
 }
 
 func (b *Bot) showStudioHome(chatID, userID int64, editMsgID int) {
+	if !b.toolAllowed(chatID, userID, "st_home") {
+		b.sendText(chatID, closedText)
+		return
+	}
+	b.clearUserPending(userID)
 	s := b.loadStudioSession(userID)
+	if s.invalid {
+		b.sendText(chatID, "Не удалось открыть галерею. Прежние файлы сохранены.")
+		return
+	}
 	b.studioLock()
 	s.Active = true
 	if access := b.auth.ImageAccess(userID); access == "gemini" || access == "openai" {
@@ -202,81 +214,41 @@ func (b *Bot) showStudioHome(chatID, userID int64, editMsgID int) {
 			selectedCount++
 		}
 	}
-	lastPrompt := s.LastPrompt
 	b.saveStudioSession(s)
 	b.studioUnlock()
-
-	openAIReady := b.getOpenAIKey() != ""
-	geminiReady := b.getGeminiKey() != ""
-	groqReady := b.getGroqKey() != ""
-
-	var sb strings.Builder
-	sb.WriteString("🎨 <b>Творческая студия: Картинки и PDF</b>\n\n")
-	sb.WriteString(fmt.Sprintf("• <b>Активная модель:</b> %s\n", html.EscapeString(b.studioModelLabel(model))))
-	sb.WriteString(fmt.Sprintf("• <b>Сохранённых картинок:</b> %d (в PDF: %d)\n", assetCount, selectedCount))
-	if lastPrompt != "" {
-		lp := lastPrompt
-		if len([]rune(lp)) > 110 {
-			lp = string([]rune(lp)[:107]) + "..."
+	access := b.auth.ImageAccess(userID)
+	title := fmt.Sprintf("<b>Студия</b>   ·   %d из 12 фото   ·   Выбрано %d", assetCount, selectedCount)
+	if b.auth.Allows(userID, "photos") {
+		title += "\n\nПришлите фото или альбом. В галерее отметьте нужные страницы. PDF из фото сохранит их порядок."
+		if cloudEnabled() && b.auth.Allows(userID, "cloud") {
+			title += "\n☁️ Распознавание и сборка PDF на общей машине."
 		}
-		sb.WriteString(fmt.Sprintf("• <b>Последний запрос:</b> <i>%s</i>\n", html.EscapeString(lp)))
 	}
-	sb.WriteString("\nВаш доступ к изображениям: <code>" + html.EscapeString(b.auth.ImageAccess(userID)) + "</code>\n<b>Подключённые движки:</b>\n")
-	if openAIReady {
-		sb.WriteString("• OpenAI (<code>" + html.EscapeString(imageModel()) + "</code>): ✅ готов\n")
+	canGenerate := access != "off" && ((model == "openai" && b.getOpenAIKey() != "") || (model == "gemini" && b.getGeminiKey() != ""))
+	if access == "off" {
+		title += "\n\nГенерация отключена · /models"
+	} else if !canGenerate {
+		title += "\n\nДля модели " + html.EscapeString(model) + " пока нет ключа."
 	} else {
-		sb.WriteString("• OpenAI (<code>" + html.EscapeString(imageModel()) + "</code>): ⏳ ждёт ключ владельца\n")
+		title += "\n\nМодель  ·  " + html.EscapeString(b.studioModelLabel(model))
 	}
-	if geminiReady {
-		sb.WriteString("• Gemini Image: ✅ готов\n")
+	rows := []buttons{row(btn(fmt.Sprintf("▧  Галерея  ·  %d", assetCount), "st_gallery"))}
+	rows = append(rows, b.albumButtons(userID)...)
+	if canGenerate {
+		rows = append(rows, row(btn("✦ Создать", "st_ask_img")))
 	}
-	if groqReady {
-		sb.WriteString("• PDF-вёрстка (WeasyPrint + ИИ): ✅ готова\n")
-	}
-
-	sb.WriteString("\n💬 <i>Вы сейчас в режиме Студии: просто напишите идею для обсуждения, отправьте фото для правок/PDF или используйте команды:</i>\n")
-	sb.WriteString("• <code>/img описание</code> — сразу создать картинку\n")
-	sb.WriteString("• <code>/pdf тема и структура</code> — собрать PDF с картинками\n")
-	sb.WriteString("• Ответьте реплаем на любую картинку — чтобы изменить её")
-
-	nextModel := "🔄 Модель → Gemini"
-	if model == studioModelGemini {
-		nextModel = "🔄 Модель → ChatGPT"
-	}
-
-	if b.auth.ImageAccess(userID) != "both" {
-		nextModel = "🔐 Права · /models"
-	}
-	markup := tgbotapi.NewInlineKeyboardMarkup(
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🎨 Создать картинку", "st_ask_img"),
-			tgbotapi.NewInlineKeyboardButtonData("📄 Собрать PDF", "st_ask_pdf"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("✨ Придумать промпт", "st_ask_discuss"),
-			tgbotapi.NewInlineKeyboardButtonData(nextModel, "st_toggle_model"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("🖼 Галерея (%d)", assetCount), "st_gallery"),
-			tgbotapi.NewInlineKeyboardButtonData("🗑 Очистить сессию", "st_clear"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🚪 Выйти в обычный чат", "st_exit"),
-		),
-	)
-
-	if editMsgID > 0 {
-		edit := tgbotapi.NewEditMessageText(chatID, editMsgID, sb.String())
-		edit.ParseMode = "HTML"
-		edit.ReplyMarkup = &markup
-		if _, err := b.api.Send(edit); err == nil {
-			return
+	if b.getGroqKey() != "" {
+		ideas := row(btn("✨ Идеи", "st_ask_discuss"))
+		if b.auth.Allows(userID, "pdf") {
+			ideas = append(ideas, btn("PDF по теме", "st_ask_pdf"))
 		}
+		rows = append(rows, ideas)
 	}
-	msg := tgbotapi.NewMessage(chatID, sb.String())
-	msg.ParseMode = "HTML"
-	msg.ReplyMarkup = markup
-	_, _ = b.api.Send(msg)
+	if access == "both" {
+		rows = append(rows, row(btn("Сменить модель", "st_toggle_model")))
+	}
+	rows = append(rows, row(btn("Очистить…", "st_clear"), btn("‹ В чат", "st_exit")))
+	b.card(chatID, editMsgID, title, rows...)
 }
 
 // runWithLiveTimer displays a live ticking Telegram status message while work runs.
@@ -369,8 +341,8 @@ func (b *Bot) handleStudioCallback(cb *tgbotapi.CallbackQuery, answerCb func(str
 	chatID := cb.Message.Chat.ID
 	msgID := cb.Message.MessageID
 
-	if !b.studioCanUse(userID) {
-		answerCb("🔒 Доступно авторизованным пользователям и администратору.", true)
+	if !b.toolAllowed(chatID, userID, data) {
+		answerCb(closedText, true)
 		return true
 	}
 
@@ -455,7 +427,15 @@ func (b *Bot) handleStudioCallback(cb *tgbotapi.CallbackQuery, answerCb func(str
 		b.showStudioGallery(chatID, userID, msgID)
 		return true
 
+	case data == "st_ocr" || data == "st_album_pdf":
+		answerCb("", false)
+		b.albumResult(userID, data)
+		return true
 	case data == "st_clear":
+		answerCb("", false)
+		b.card(chatID, msgID, "<b>Очистить Студию?</b>\nФото и обсуждение этой сессии будут удалены.", row(btn("Да, очистить", "st_confirm_clear"), btn("Оставить", "st_home")))
+		return true
+	case data == "st_confirm_clear":
 		s := b.loadStudioSession(userID)
 		b.studioLock()
 		s.Assets = nil
@@ -465,9 +445,9 @@ func (b *Bot) handleStudioCallback(cb *tgbotapi.CallbackQuery, answerCb func(str
 		s.ProposedPDF = ""
 		s.LastPDFRel = ""
 		b.saveStudioSession(s)
-		b.studioUnlock()
 		_ = os.RemoveAll(filepath.Join(b.studioUserDir(userID), "assets"))
 		_ = os.MkdirAll(filepath.Join(b.studioUserDir(userID), "assets"), 0o755)
+		b.studioUnlock()
 		answerCb("Сессия очищена", false)
 		b.showStudioHome(chatID, userID, msgID)
 		return true
@@ -539,7 +519,7 @@ func (b *Bot) handleStudioCallback(cb *tgbotapi.CallbackQuery, answerCb func(str
 		}
 		b.saveStudioSession(s)
 		b.studioUnlock()
-		answerCb("Обновлён выбор для PDF", false)
+		answerCb("Подборка обновлена", false)
 		b.showStudioGallery(chatID, userID, msgID)
 		return true
 	}
@@ -582,49 +562,27 @@ func (b *Bot) showStudioGallery(chatID, userID int64, editMsgID int) {
 	assets := append([]studioAsset(nil), s.Assets...)
 	b.studioUnlock()
 
-	if len(assets) == 0 {
-		b.sendText(chatID, "🖼 <b>Галерея пуста.</b>\nСоздайте картинку командой <code>/img ...</code> или отправьте своё фото в режиме Студии.")
-		return
-	}
-
-	var sb strings.Builder
-	sb.WriteString("🖼 <b>Картинки в текущей сессии</b>\nНажмите на картинку, чтобы включить/исключить её из PDF:\n\n")
-	var rows [][]tgbotapi.InlineKeyboardButton
-	for _, a := range assets {
-		mark := "⬜"
+	rows := []buttons{}
+	selected := 0
+	for i, a := range assets {
 		if a.SelectedForPDF {
-			mark = "✅"
+			selected++
 		}
-		desc := a.Prompt
-		if desc == "" {
-			desc = filepath.Base(a.RelPath)
+		desc := strings.Join(strings.Fields(a.Prompt), " ")
+		if len([]rune(desc)) > 30 {
+			desc = string([]rune(desc)[:29]) + "…"
 		}
-		if len([]rune(desc)) > 36 {
-			desc = string([]rune(desc)[:33]) + "..."
-		}
-		sb.WriteString(fmt.Sprintf("%s <b>%s</b> — <i>%s</i>\n", mark, html.EscapeString(a.ID), html.EscapeString(desc)))
-		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("%s %s: %s", mark, a.ID, desc), "st_pdf_tog:"+a.ID),
-		))
+		rows = append(rows, row(btn(fmt.Sprintf("%s%d  ·  %s", mark(a.SelectedForPDF), i+1, desc), "st_pdf_tog:"+a.ID)))
 	}
-	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-		tgbotapi.NewInlineKeyboardButtonData("📄 Собрать PDF", "st_make_pdf"),
-		tgbotapi.NewInlineKeyboardButtonData("🔙 В Студию", "st_home"),
-	))
-	markup := tgbotapi.NewInlineKeyboardMarkup(rows...)
-
-	if editMsgID > 0 {
-		edit := tgbotapi.NewEditMessageText(chatID, editMsgID, sb.String())
-		edit.ParseMode = "HTML"
-		edit.ReplyMarkup = &markup
-		if _, err := b.api.Send(edit); err == nil {
-			return
-		}
+	title := fmt.Sprintf("<b>Галерея</b>   ·   Выбрано %d из %d\nНажмите на строку, чтобы изменить подборку.", selected, len(assets))
+	if len(assets) == 0 {
+		title = "<b>Галерея пуста</b>\nПришлите фото в Студию."
 	}
-	msg := tgbotapi.NewMessage(chatID, sb.String())
-	msg.ParseMode = "HTML"
-	msg.ReplyMarkup = markup
-	_, _ = b.api.Send(msg)
+	if selected > 0 {
+		rows = append(rows, b.albumButtons(userID)...)
+	}
+	rows = append(rows, row(btn("‹ В Студию", "st_home")))
+	b.card(chatID, editMsgID, title, rows...)
 }
 
 func (b *Bot) processStudioPendingInput(msg *IncomingMessage, kind, text string) bool {
@@ -649,7 +607,7 @@ func (b *Bot) processStudioPendingInput(msg *IncomingMessage, kind, text string)
 func (b *Bot) handleStudioTextMessage(msg *IncomingMessage, text string) bool {
 	userID := msg.From.ID
 	chatID := msg.Chat.ID
-	if !b.studioCanUse(userID) {
+	if !b.auth.Allows(userID, "studio") {
 		return false
 	}
 
@@ -671,7 +629,16 @@ func (b *Bot) handleStudioTextMessage(msg *IncomingMessage, text string) bool {
 }
 
 func (b *Bot) saveStudioPhotoAssets(chatID, userID int64, items []photoBatchItem, replyToID int) {
+	if !b.toolAllowed(chatID, userID, "st_ocr") {
+		b.sendText(chatID, closedText)
+		return
+	}
+
 	s := b.loadStudioSession(userID)
+	if s.invalid {
+		b.sendText(chatID, "Не удалось открыть галерею. Прежние файлы сохранены.")
+		return
+	}
 	b.studioLock()
 	s.Active = true
 	userDir := b.studioUserDir(userID)
@@ -717,20 +684,13 @@ func (b *Bot) saveStudioPhotoAssets(chatID, userID int64, items []photoBatchItem
 		return
 	}
 	last := added[len(added)-1]
-	txt := fmt.Sprintf(
-		"📸 <b>Добавлено в Студию (%d шт.)</b>\nПоследняя: <code>%s</code> (%s)\n\nМожете ответить реплаем на фото, отредактировать через ИИ или сразу собрать PDF:",
-		len(added), html.EscapeString(last.ID), html.EscapeString(last.Prompt),
-	)
-	markup := tgbotapi.NewInlineKeyboardMarkup(
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("✏️ Изменить "+last.ID, "st_edit:"+last.ID),
-			tgbotapi.NewInlineKeyboardButtonData("📄 Собрать PDF", "st_make_pdf"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🖼 Галерея", "st_gallery"),
-			tgbotapi.NewInlineKeyboardButtonData("🏠 Студия", "st_home"),
-		),
-	)
+	txt := fmt.Sprintf("<b>В галерее ещё %d фото</b>\nНовые фото уже отмечены. Проверьте подборку перед сборкой.", len(added))
+	rows := b.albumButtons(userID)
+	if b.auth.ImageAccess(userID) != "off" {
+		rows = append(rows, row(btn("Изменить "+last.ID, "st_edit:"+last.ID)))
+	}
+	rows = append(rows, row(btn("Галерея", "st_gallery"), btn("‹ В Студию", "st_home")))
+	markup := tgbotapi.NewInlineKeyboardMarkup(rows...)
 	out := tgbotapi.NewMessage(chatID, txt)
 	out.ParseMode = "HTML"
 	out.ReplyMarkup = markup
@@ -767,6 +727,11 @@ func imageModel() string {
 }
 
 func (b *Bot) runStudioImageGenerate(chatID, userID int64, prompt, modelOverride string, replyToMsgID int) {
+	if !b.toolAllowed(chatID, userID, "st_img") {
+		b.sendText(chatID, closedText)
+		return
+	}
+
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		b.sendText(chatID, "⚠️ Укажите описание картинки, например: <code>/img человек на электросамокате зимой в Казани</code>")
@@ -814,6 +779,11 @@ func (b *Bot) runStudioImageGenerate(chatID, userID int64, prompt, modelOverride
 }
 
 func (b *Bot) runStudioImageEdit(chatID, userID int64, assetID, editInstruction string, replyToMsgID int) {
+	if !b.toolAllowed(chatID, userID, "st_edit") {
+		b.sendText(chatID, closedText)
+		return
+	}
+
 	asset := b.findStudioAsset(userID, assetID)
 	if asset == nil {
 		b.sendText(chatID, "⚠️ Исходная картинка не найдена в вашей Студии.")
@@ -869,6 +839,10 @@ func (b *Bot) runStudioImageEdit(chatID, userID int64, assetID, editInstruction 
 
 func (b *Bot) saveAndSendStudioImage(chatID, userID int64, imgBytes []byte, prompt, provider, usedModel string, replyToMsgID int, isEdit bool) {
 	s := b.loadStudioSession(userID)
+	if s.invalid {
+		b.sendText(chatID, "Не удалось открыть галерею. Прежние файлы сохранены.")
+		return
+	}
 	b.studioLock()
 	s.Active = true
 	s.LastPrompt = prompt
@@ -1065,6 +1039,11 @@ func (b *Bot) runStudioDiscussion(chatID, userID int64, userMsg string, replyToM
 }
 
 func (b *Bot) runStudioPDF(chatID, userID int64, topic string, replyToMsgID int) {
+	if !b.toolAllowed(chatID, userID, "st_pdf") {
+		b.sendText(chatID, closedText)
+		return
+	}
+
 	groqKey := b.getGroqKey()
 	if groqKey == "" {
 		b.sendText(chatID, "⚠️ Для генерации PDF требуется GROQ_API_KEY.")
@@ -1082,9 +1061,7 @@ func (b *Bot) runStudioPDF(chatID, userID int64, topic string, replyToMsgID int)
 			selected = append(selected, a)
 		}
 	}
-	if len(selected) == 0 && len(s.Assets) > 0 {
-		selected = append(selected, s.Assets[len(s.Assets)-1])
-	}
+
 	hist := append([]studioTurn(nil), s.Discussion...)
 	b.studioUnlock()
 

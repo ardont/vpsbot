@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -138,10 +139,14 @@ func (b *Bot) loadMonitors() {
 	b.monitors = make(map[string]*webMonitor)
 	data, err := os.ReadFile(b.monitorsFilePath())
 	if err != nil {
+		b.monitorsInvalid = !os.IsNotExist(err)
 		return
 	}
 	var list []*webMonitor
-	if err := json.Unmarshal(data, &list); err == nil {
+	if err := json.Unmarshal(data, &list); err != nil {
+		b.monitorsInvalid = true
+		return
+	} else {
 		for _, m := range list {
 			if m != nil && m.ID != "" {
 				b.monitors[m.ID] = m
@@ -151,6 +156,9 @@ func (b *Bot) loadMonitors() {
 }
 
 func (b *Bot) saveMonitorsLocked() {
+	if b.monitorsInvalid {
+		return
+	}
 	var list []*webMonitor
 	for _, m := range b.monitors {
 		if m != nil {
@@ -162,7 +170,7 @@ func (b *Bot) saveMonitorsLocked() {
 	})
 	_ = os.MkdirAll(filepath.Dir(b.monitorsFilePath()), 0o755)
 	if raw, err := json.MarshalIndent(list, "", "  "); err == nil {
-		_ = os.WriteFile(b.monitorsFilePath(), raw, 0o600)
+		_ = saveToolState(b.monitorsFilePath(), raw)
 	}
 }
 
@@ -230,7 +238,7 @@ func (b *Bot) processDueMonitors(ctx context.Context, nowMSK time.Time) {
 	b.monitorsMu.Lock()
 	var due []*webMonitor
 	for _, m := range b.monitors {
-		if m == nil || !m.Enabled {
+		if m == nil || !m.Enabled || !b.monitorAllowed(m.UserID) || m.ChatID != m.UserID {
 			continue
 		}
 		if m.ScheduleMode == "interval" {
@@ -257,12 +265,15 @@ func (b *Bot) processDueMonitors(ctx context.Context, nowMSK time.Time) {
 	b.monitorsMu.Unlock()
 
 	for _, m := range due {
+		if !b.monitorAllowed(m.UserID) {
+			continue
+		}
 		checkCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		msg, updated := b.executeMonitorCheck(checkCtx, m, false)
 		cancel()
 
 		b.monitorsMu.Lock()
-		if cur, ok := b.monitors[m.ID]; ok && cur != nil {
+		if cur, ok := b.monitors[m.ID]; ok && cur != nil && cur.UserID == m.UserID && cur.Enabled && b.monitorAllowed(m.UserID) {
 			cur.LastCheckAt = nowMSK
 			cur.LastStatus = updated.LastStatus
 			cur.LastMinPrice = updated.LastMinPrice
@@ -278,10 +289,12 @@ func (b *Bot) processDueMonitors(ctx context.Context, nowMSK time.Time) {
 				cur.LastAlertAt = nowMSK
 			}
 			b.saveMonitorsLocked()
+		} else {
+			msg = ""
 		}
 		b.monitorsMu.Unlock()
 
-		if msg != "" {
+		if msg != "" && b.monitorAllowed(m.UserID) {
 			b.sendHTMLChunked(m.ChatID, msg, nil, 0)
 		}
 	}
@@ -393,6 +406,9 @@ func callGroqWithFallback(ctx context.Context, groqKey string, candidates []groq
 
 // runGroqWebSearch executes a Groq chat or web search query with automatic 429 model fallback.
 func (b *Bot) runGroqWebSearch(ctx context.Context, history []map[string]string, userPrompt string, sysExtra string, forceSearch bool) (string, error) {
+	return b.chatSearch(ctx, history, userPrompt, sysExtra, forceSearch, true)
+}
+func (b *Bot) chatSearch(ctx context.Context, history []map[string]string, userPrompt, sysExtra string, forceSearch, allowed bool) (string, error) {
 	groqKey := b.getGroqKey()
 	if groqKey == "" {
 		return "", fmt.Errorf("GROQ_API_KEY не задан")
@@ -402,11 +418,11 @@ func (b *Bot) runGroqWebSearch(ctx context.Context, history []map[string]string,
 	nowMSK := time.Now().In(mskLoc)
 	tomorrowMSK := nowMSK.AddDate(0, 0, 1)
 
-	useSearch := forceSearch || needsWebSearch(userPrompt)
+	useSearch := allowed && (forceSearch || needsWebSearch(userPrompt))
 
 	// Zero-token pre-fetch from Kassir when user asks about city tickets/theaters
 	ticketPrefetch := ""
-	if looksLikeTicketOrEventQuery(userPrompt) {
+	if allowed && looksLikeTicketOrEventQuery(userPrompt) {
 		if city, ok := detectCityInText(userPrompt); ok {
 			catKey := "theater"
 			lowP := strings.ToLower(userPrompt)
@@ -576,6 +592,9 @@ func validatePublicMonitorURL(rawURL string) (*url.URL, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return nil, fmt.Errorf("укажите корректный http/https адрес")
 	}
+	if u.User != nil {
+		return nil, fmt.Errorf("ссылки с логином или паролем запрещены")
+	}
 	if allowPrivateMonitorURLs {
 		return u, nil
 	}
@@ -603,7 +622,8 @@ func validatePublicMonitorURL(rawURL string) (*url.URL, error) {
 }
 
 func isPublicIP(ip netip.Addr) bool {
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return false
 	}
 	// Block CGNAT / Tailscale range 100.64.0.0/10
@@ -615,8 +635,25 @@ func isPublicIP(ip netip.Addr) bool {
 }
 
 func safePublicHTTPClient() *http.Client {
+	// Enforce the network boundary on the actual IP selected by the dialer,
+	// including on redirects and after a DNS record changes.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DisableKeepAlives = true
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	dialer.ControlContext = func(ctx context.Context, network, address string, _ syscall.RawConn) error {
+		if allowPrivateMonitorURLs {
+			return nil
+		}
+		addr, err := netip.ParseAddrPort(address)
+		if err != nil || !isPublicIP(addr.Addr()) {
+			return fmt.Errorf("запрещён внутренний адрес")
+		}
+		return nil
+	}
+	transport.DialContext = dialer.DialContext
 	return &http.Client{
-		Timeout: 15 * time.Second,
+		Transport: transport, Timeout: 15 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return fmt.Errorf("слишком много редиректов")
@@ -643,9 +680,6 @@ func fetchHTMLText(ctx context.Context, targetURL string, enforcePublic bool) (s
 	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
 
 	client := safePublicHTTPClient()
-	if !enforcePublic {
-		client = &http.Client{Timeout: 15 * time.Second}
-	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", 0, err
@@ -662,6 +696,11 @@ func fetchHTMLText(ctx context.Context, targetURL string, enforcePublic bool) (s
 // fetchRenderedHTMLWithBloodBrowser renders a JS-heavy public URL via blood-browser CLI when plain HTTP is insufficient.
 func fetchRenderedHTMLWithBloodBrowser(ctx context.Context, targetURL string, enforcePublic bool) (string, error) {
 	if enforcePublic {
+		// A browser can fetch subresources independently of the HTTP client's IP
+		// policy. Require a separately isolated renderer before using this path.
+		if os.Getenv("KARITA_ISOLATED_BROWSER") != "1" {
+			return "", fmt.Errorf("изолированный браузер не настроен")
+		}
 		if _, err := validatePublicMonitorURL(targetURL); err != nil {
 			return "", err
 		}
@@ -672,12 +711,19 @@ func fetchRenderedHTMLWithBloodBrowser(ctx context.Context, targetURL string, en
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, binPath, "html", "--concurrency", "1", targetURL)
-	out, err := cmd.Output()
-	if err != nil {
+	cmd := exec.CommandContext(runCtx, "/usr/bin/systemd-run", "--quiet", "--wait", "--collect", "--pipe", "--expand-environment=no",
+		"-p", "DynamicUser=yes", "-p", "PrivateTmp=yes", "-p", "ProtectHome=yes", "-p", "ProtectSystem=strict", "-p", "NoNewPrivileges=yes",
+		"-p", "PrivateDevices=yes", "-p", "ProtectProc=invisible", "-p", "InaccessiblePaths=/opt", "-p", "RestrictAddressFamilies=AF_INET AF_INET6",
+		"-p", "MemoryMax=384M", "-p", "TasksMax=64", "-p", "RuntimeMaxSec=25",
+		"-p", "IPAddressDeny=0.0.0.0/8 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 224.0.0.0/4 240.0.0.0/4 ::/0",
+		"-p", "IPAddressAllow=127.0.0.53", "-E", "HOME=/tmp", binPath, "html", "--concurrency", "1", targetURL)
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
+	buf := &boundedOutput{remaining: 2 << 20}
+	cmd.Stdout = struct{ io.Writer }{buf}
+	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("blood-browser: %w", err)
 	}
-	return string(out), nil
+	return buf.String(), nil
 }
 
 func looksLikeEmptyJSApp(rawHTML string) bool {
@@ -802,7 +848,7 @@ func (b *Bot) fetchKassirCityEvents(ctx context.Context, citySlug, catKey string
 	if code != http.StatusOK {
 		return nil, targetURL, fmt.Errorf("Kassir HTTP %d", code)
 	}
-	all := parseKassirHTML(raw, hostRoot)
+	all := b.events(ctx, raw, hostRoot)
 	return filterKassirEvents(all, maxPrice, keyword), targetURL, nil
 }
 
@@ -965,11 +1011,11 @@ func (b *Bot) executeMonitorCheck(ctx context.Context, m *webMonitor, forceRepor
 			}
 			return "", updated
 		}
-		snap := inspectPageSnapshot(raw, code)
+		snap := b.page(ctx, m.UserID, raw, code)
 		// Fallback to headless blood-browser if plain HTTP returned a JS shell without prices/content
 		if !snap.Blocked && (len(snap.Prices) == 0 || looksLikeEmptyJSApp(raw)) {
 			if rendered, rErr := fetchRenderedHTMLWithBloodBrowser(ctx, m.TargetURL, true); rErr == nil && len(rendered) > 0 {
-				rSnap := inspectPageSnapshot(rendered, http.StatusOK)
+				rSnap := b.page(ctx, m.UserID, rendered, http.StatusOK)
 				if !rSnap.Blocked && (rSnap.Available || len(rSnap.Prices) > len(snap.Prices) || len(rSnap.Sessions) > len(snap.Sessions)) {
 					snap = rSnap
 				}
@@ -1046,47 +1092,27 @@ func (b *Bot) showParserMonitorHome(chatID, userID int64, editMsgID int) {
 		}
 	}
 
-	txt := fmt.Sprintf(
-		"🔍 <b>Умный поиск в интернете и мониторинг билетов</b>\n\n"+
-			"• <b>Активных подписок/мониторов:</b> %d\n\n"+
-			"Что можно сделать:\n"+
-			"• <b>Поиск в интернете</b> — актуальные цены, расписания, театры, новости в любом городе.\n"+
-			"• <b>Парсер билетов (Kassir + поиск)</b> — подборки недорогих спектаклей/концертов под ваш бюджет.\n"+
-			"• <b>Ежедневный монитор билетов</b> — уведомления о дешёвых или новых билетах по выбранному городу.\n"+
-			"• <b>Ловец отказных билетов по ссылке</b> — следит за конкретным спектаклем/сайтом и сразу пишет, если появились билеты или упала цена.",
-		activeCount,
-	)
-
-	markup := tgbotapi.NewInlineKeyboardMarkup(
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🌐 Поиск в интернете", "pm_ask_web"),
-			tgbotapi.NewInlineKeyboardButtonData("🎭 Найти билеты", "pm_find_city"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🔔 Монитор дешёвых билетов", "pm_mon_city"),
-			tgbotapi.NewInlineKeyboardButtonData("🕸 Парсинг ссылки", "pm_ask_parse"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🎟 Ловец билетов по ссылке", "pm_new_url"),
-			tgbotapi.NewInlineKeyboardButtonData("📰 Веб-подписка", "pm_new_web"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("📋 Мои подписки (%d)", len(monitors)), "pm_list"),
-		),
-	)
-
-	if editMsgID > 0 {
-		edit := tgbotapi.NewEditMessageText(chatID, editMsgID, txt)
-		edit.ParseMode = "HTML"
-		edit.ReplyMarkup = &markup
-		if _, err := b.api.Send(edit); err == nil {
-			return
-		}
+	if !b.toolAllowed(chatID, userID, "pm_home") {
+		b.sendText(chatID, closedText)
+		return
 	}
-	msg := tgbotapi.NewMessage(chatID, txt)
-	msg.ParseMode = "HTML"
-	msg.ReplyMarkup = markup
-	_, _ = b.api.Send(msg)
+	b.clearUserPending(userID)
+	b.setDraft(userID, nil)
+	if b.isStudioActive(userID) {
+		b.setStudioActive(userID, false)
+	}
+	txt := "<b>Поиск и билеты</b>\n\nРазово проверьте цены по ссылке или выберите город и бюджет."
+	rows := []buttons{row(btn("Проверить сайт", "pm_ask_parse"), btn("Афиша", "pm_find_city")), row(btn("Поиск в интернете", "pm_ask_web"))}
+	if b.monitorsInvalid {
+		txt += "\n\nПодписки временно недоступны. Сохранённые данные защищены от перезаписи."
+	} else if b.monitorAllowed(userID) {
+		txt += fmt.Sprintf("\n\n<b>Подписки</b>   ·   %d активны   ·   %d на паузе\nСообщу, когда появятся билеты или снизится цена.", activeCount, len(monitors)-activeCount)
+		rows = append(rows, row(btn("＋ По ссылке", "pm_new_url"), btn("＋ По городу", "pm_mon_city")), row(btn("＋ По запросу", "pm_new_web"), btn(fmt.Sprintf("Мои · %d", len(monitors)), "pm_list")))
+	}
+	if b.auth.IsAdmin(userID) {
+		rows = append(rows, row(btn("‹ В меню", "menu_main")))
+	}
+	b.card(chatID, editMsgID, txt, rows...)
 }
 
 func (b *Bot) showCitySelection(chatID, userID int64, flow string, editMsgID int) {
@@ -1286,8 +1312,8 @@ func (b *Bot) handleParserMonitorCallback(cb *tgbotapi.CallbackQuery, answerCb f
 	chatID := cb.Message.Chat.ID
 	msgID := cb.Message.MessageID
 
-	if !b.studioCanUse(userID) {
-		answerCb("🔒 Доступно авторизованным пользователям.", true)
+	if !b.toolAllowed(chatID, userID, data) {
+		answerCb(closedText, true)
 		return true
 	}
 
@@ -1479,7 +1505,7 @@ func (b *Bot) findUserMonitor(userID int64, id string) *webMonitor {
 func (b *Bot) createTicketMonitor(chatID, userID int64, citySlug, catKey string, maxPrice int, keyword, mode, timeMSK string, intervalMin int) *webMonitor {
 	b.loadMonitors()
 	city := findCityBySlug(citySlug)
-	id := fmt.Sprintf("m%d", time.Now().UnixNano()%1000000)
+	id := fmt.Sprintf("m%d", time.Now().UnixNano())
 	m := &webMonitor{
 		ID:           id,
 		UserID:       userID,
@@ -1497,7 +1523,8 @@ func (b *Bot) createTicketMonitor(chatID, userID int64, citySlug, catKey string,
 		CreatedAt:    time.Now(),
 	}
 	b.monitorsMu.Lock()
-	b.monitors[id] = m
+	stored := *m
+	b.monitors[id] = &stored
 	b.saveMonitorsLocked()
 	b.monitorsMu.Unlock()
 	cp := *m
@@ -1505,6 +1532,9 @@ func (b *Bot) createTicketMonitor(chatID, userID int64, citySlug, catKey string,
 }
 
 func (b *Bot) runMonitorNowAsync(chatID int64, m *webMonitor) {
+	if m == nil || chatID != m.UserID || !b.monitorAllowed(m.UserID) {
+		return
+	}
 	go func() {
 		var outMsg string
 		b.runWithLiveTimer(chatID, 0, "🔎 Проверяю сайт и цены...", func(updateLabel func(string)) {
@@ -1526,7 +1556,7 @@ func (b *Bot) runMonitorNowAsync(chatID int64, m *webMonitor) {
 			}
 			b.monitorsMu.Unlock()
 		})
-		if outMsg != "" {
+		if outMsg != "" && b.monitorAllowed(m.UserID) && b.findUserMonitor(m.UserID, m.ID) != nil {
 			b.sendHTMLChunked(chatID, outMsg, nil, 0)
 		}
 	}()
@@ -1575,7 +1605,7 @@ func (b *Bot) runInstantURLParse(chatID, userID int64, rawURL string, replyToMsg
 	}
 	targetURL := u.String()
 	var outHTML string
-	b.runWithLiveTimer(chatID, replyToMsgID, "🕸 Парсинг страницы (HTTP + Blood Browser)...", func(updateLabel func(string)) {
+	b.runWithLiveTimer(chatID, replyToMsgID, "Проверяю цены и даты…", func(updateLabel func(string)) {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
 		raw, code, fErr := fetchHTMLText(ctx, targetURL, true)
@@ -1583,12 +1613,12 @@ func (b *Bot) runInstantURLParse(chatID, userID int64, rawURL string, replyToMsg
 			outHTML = "⚠️ Ошибка загрузки ссылки: <code>" + html.EscapeString(fErr.Error()) + "</code>"
 			return
 		}
-		snap := inspectPageSnapshot(raw, code)
+		snap := b.page(ctx, userID, raw, code)
 		engine := "HTTP-парсер"
 		if !snap.Blocked && (len(snap.Prices) == 0 || looksLikeEmptyJSApp(raw)) {
 			updateLabel("🕸 Рендерю JS через Blood Browser...")
 			if rendered, rErr := fetchRenderedHTMLWithBloodBrowser(ctx, targetURL, true); rErr == nil && len(rendered) > 0 {
-				rSnap := inspectPageSnapshot(rendered, http.StatusOK)
+				rSnap := b.page(ctx, userID, rendered, http.StatusOK)
 				if !rSnap.Blocked && (rSnap.Available || len(rSnap.Prices) > len(snap.Prices) || len(rSnap.Sessions) > len(snap.Sessions)) {
 					snap = rSnap
 					raw = rendered
@@ -1640,7 +1670,11 @@ func (b *Bot) processParserMonitorPendingInput(msg *IncomingMessage, kind, text 
 
 	switch kind {
 	case "pm_parse_url":
-		targetURL := strings.Fields(strings.TrimSpace(text))[0]
+		fields := strings.Fields(text)
+		if len(fields) == 0 {
+			return true
+		}
+		targetURL := fields[0]
 		b.runInstantURLParse(chatID, userID, targetURL, msg.MessageID)
 		return true
 
@@ -1728,7 +1762,7 @@ func (b *Bot) processParserMonitorPendingInput(msg *IncomingMessage, kind, text 
 			maxPrice = parsePriceInt(parts[1])
 		}
 		b.loadMonitors()
-		id := fmt.Sprintf("m%d", time.Now().UnixNano()%1000000)
+		id := fmt.Sprintf("m%d", time.Now().UnixNano())
 		m := &webMonitor{
 			ID:           id,
 			UserID:       userID,
@@ -1742,7 +1776,8 @@ func (b *Bot) processParserMonitorPendingInput(msg *IncomingMessage, kind, text 
 			CreatedAt:    time.Now(),
 		}
 		b.monitorsMu.Lock()
-		b.monitors[id] = m
+		stored := *m
+		b.monitors[id] = &stored
 		b.saveMonitorsLocked()
 		b.monitorsMu.Unlock()
 		b.sendText(chatID, "🎟 <b>Ловец билетов по ссылке включён!</b>\nПроверяю каждые 60 мин и сразу сообщу, если появятся отказные билеты или снизится цена. Запускаю первую проверку...")
@@ -1752,7 +1787,7 @@ func (b *Bot) processParserMonitorPendingInput(msg *IncomingMessage, kind, text 
 	case "pm_new_web":
 		q := strings.TrimSpace(text)
 		b.loadMonitors()
-		id := fmt.Sprintf("m%d", time.Now().UnixNano()%1000000)
+		id := fmt.Sprintf("m%d", time.Now().UnixNano())
 		m := &webMonitor{
 			ID:           id,
 			UserID:       userID,
@@ -1765,7 +1800,8 @@ func (b *Bot) processParserMonitorPendingInput(msg *IncomingMessage, kind, text 
 			CreatedAt:    time.Now(),
 		}
 		b.monitorsMu.Lock()
-		b.monitors[id] = m
+		stored := *m
+		b.monitors[id] = &stored
 		b.saveMonitorsLocked()
 		b.monitorsMu.Unlock()
 		b.sendText(chatID, fmt.Sprintf("📰 <b>Ежедневная подписка создана!</b>\nБуду присылать свежую сводку в <b>09:00 МСК</b> по запросу: <i>%s</i>\n\nЗапускаю первую проверку...", html.EscapeString(q)))
