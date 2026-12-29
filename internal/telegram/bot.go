@@ -1,7 +1,6 @@
 package telegram
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -61,6 +60,10 @@ type Bot struct {
 	studioDir       string
 	studioMu        sync.Mutex
 	studioSessions  map[int64]*studioSession
+	monitorsFile    string
+	monitorsMu      sync.Mutex
+	monitors        map[string]*webMonitor
+	monitorDrafts   map[int64]*monitorWizardDraft
 	lastKbSent      sync.Map // map[int64]time.Time — throttle persistent keyboard resend
 	audioMu         sync.Mutex
 	audioBatches    map[int64]*audioBatchState
@@ -199,6 +202,7 @@ func (b *Bot) StartPolling(ctx context.Context) error {
 
 	// Start background reminder worker for group and personal schedules
 	go b.startReminderWorker(ctx)
+	go b.startWebMonitorWorker(ctx)
 	go b.startLearningWorkers(ctx)
 
 	offset := 0
@@ -465,6 +469,13 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		}
 		b.showStudioHome(msg.Chat.ID, userID, 0)
 		return
+	case "🔍 Поиск и Билеты", "🎭 Билеты", "🔍 Поиск":
+		if !b.studioCanUse(userID) {
+			b.sendText(msg.Chat.ID, "🔒 Поиск и мониторы доступны авторизованным пользователям.")
+			return
+		}
+		b.showParserMonitorHome(msg.Chat.ID, userID, 0)
+		return
 	case "⏰ Напоминания":
 		b.showGroupRemindersList(msg.Chat.ID, msg.Chat.ID)
 		return
@@ -561,7 +572,7 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 				b.sendPersistentKeyboard(msg.Chat.ID, "👋 <b>Добро пожаловать в SuperBot!</b>\nКнопки быстрого доступа (включая «🎓 Обучение») закреплены внизу экрана 👇")
 				b.sendMainMenu(msg.Chat.ID, "⚙️ <b>Интерактивные разделы:</b>")
 			} else {
-				b.sendPersistentKeyboard(msg.Chat.ID, "👋 <b>Добро пожаловать в личного ИИ-ассистента!</b>\n\nВы можете писать вопросы, отправлять голосовые и фото, создавать и обсуждать <b>картинки и PDF</b> в «🎨 Студии» (<code>/studio</code>, <code>/img</code>, <code>/pdf</code>), вести чек-лист задач (<code>/todo</code>) и ставить напоминания (<code>/remind ЧЧ:ММ текст</code>).")
+				b.sendPersistentKeyboard(msg.Chat.ID, "👋 <b>Добро пожаловать в личного ИИ-ассистента!</b>\n\nЯ умею искать свежую информацию в интернете (театры, цены, расписания, новости), отслеживать <b>дешёвые и отказные билеты</b> с выбором города («🔍 Поиск и Билеты» — <code>/afisha</code>, <code>/track</code>), создавать <b>картинки и PDF</b> в «🎨 Студии» (<code>/studio</code>), вести задачи (<code>/todo</code>) и ставить напоминания (<code>/remind ЧЧ:ММ текст</code>).")
 			}
 
 		case "/services", "/serv":
@@ -994,6 +1005,79 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 				return
 			}
 			b.runStudioPDF(msg.Chat.ID, userID, strings.Join(args, " "), msg.MessageID)
+
+		case "/search", "/web":
+			if !b.studioCanUse(userID) {
+				b.sendText(msg.Chat.ID, "🔒 Поиск в интернете доступен авторизованным пользователям.")
+				return
+			}
+			if len(args) == 0 {
+				b.promptUserInput(msg.Chat.ID, userID, "pm_web_search", "🌐 <b>Напишите поисковый запрос:</b>\nНапример: <i>спектакли в Казани на завтра до 2000 рублей</i>")
+				return
+			}
+			q := strings.Join(args, " ")
+			var ans string
+			var sErr error
+			b.runWithLiveTimer(msg.Chat.ID, msg.MessageID, "🌐 Ищу информацию в интернете...", func(updateLabel func(string)) {
+				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+				defer cancel()
+				ans, sErr = b.runGroqWebSearch(ctx, nil, q, "", true)
+			})
+			if sErr != nil {
+				b.sendText(msg.Chat.ID, "⚠️ Поиск временно не ответил: "+html.EscapeString(sErr.Error()))
+				return
+			}
+			b.sendHTMLChunked(msg.Chat.ID, formatter.ConvertMarkdownToTelegramHTML(ans).HTMLText, nil, msg.MessageID)
+
+		case "/afisha", "/tickets":
+			if !b.studioCanUse(userID) {
+				b.sendText(msg.Chat.ID, "🔒 Поиск билетов доступен авторизованным пользователям.")
+				return
+			}
+			if len(args) == 0 {
+				b.showCitySelection(msg.Chat.ID, userID, "search", 0)
+				return
+			}
+			rawArgs := strings.Join(args, " ")
+			city, ok := detectCityInText(rawArgs)
+			if !ok {
+				city = findCityBySlug("kzn")
+			}
+			maxPrice := 0
+			for _, tok := range args {
+				if v := parsePriceInt(tok); v >= 100 {
+					maxPrice = v
+					break
+				}
+			}
+			catKey := "theater"
+			lowArgs := strings.ToLower(rawArgs)
+			if strings.Contains(lowArgs, "концерт") {
+				catKey = "concert"
+			} else if strings.Contains(lowArgs, "дет") {
+				catKey = "kids"
+			} else if strings.Contains(lowArgs, "завтра") {
+				catKey = "tomorrow"
+			}
+			b.runInstantTicketSearch(msg.Chat.ID, city.Slug, catKey, maxPrice, "", msg.MessageID)
+
+		case "/track", "/monitors", "/watch":
+			if !b.studioCanUse(userID) {
+				b.sendText(msg.Chat.ID, "🔒 Мониторы доступны авторизованным пользователям.")
+				return
+			}
+			b.showParserMonitorHome(msg.Chat.ID, userID, 0)
+
+		case "/parse", "/scrape":
+			if !b.studioCanUse(userID) {
+				b.sendText(msg.Chat.ID, "🔒 Парсинг доступен авторизованным пользователям.")
+				return
+			}
+			if len(args) == 0 {
+				b.promptUserInput(msg.Chat.ID, userID, "pm_parse_url", "🕸 <b>Пришлите ссылку для парсинга</b> (<code>https://...</code>):")
+				return
+			}
+			b.runInstantURLParse(msg.Chat.ID, userID, args[0], msg.MessageID)
 
 		case "/new", "/reset":
 			if b.auth.IsAdmin(userID) {
@@ -1680,6 +1764,10 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 		return
 	}
 
+	if b.handleParserMonitorCallback(cb, answerCb) {
+		return
+	}
+
 	// Strictly limit Jobseeker callbacks to Job-Radar only
 	if b.auth.IsJobseeker(userID) {
 		if !strings.HasPrefix(data, "act_radar_") && !strings.HasPrefix(data, "job_filter_") && data != "menu_job_radar" {
@@ -2279,6 +2367,10 @@ func (b *Bot) syncRoleCommands(chatID, userID int64) {
 	} else {
 		cmds = []tgbotapi.BotCommand{
 			{Command: "start", Description: "Меню ИИ-ассистента"},
+			{Command: "afisha", Description: "Билеты и театры по городу"},
+			{Command: "track", Description: "Подписки на дешёвые билеты"},
+			{Command: "parse", Description: "Парсинг цен и наличия по ссылке"},
+			{Command: "search", Description: "Поиск в интернете"},
 			{Command: "studio", Description: "Студия: картинки и PDF"},
 			{Command: "img", Description: "Создать картинку (/img описание)"},
 			{Command: "pdf", Description: "Собрать PDF с картинками"},
@@ -2338,19 +2430,20 @@ func (b *Bot) getJobseekerKeyboard() tgbotapi.ReplyKeyboardMarkup {
 func (b *Bot) getDefaultPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
 	keyboard := tgbotapi.NewReplyKeyboard(
 		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("🔍 Поиск и Билеты"),
 			tgbotapi.NewKeyboardButton("🎨 Студия (Фото/PDF)"),
+		),
+		tgbotapi.NewKeyboardButtonRow(
 			tgbotapi.NewKeyboardButton("📋 Задачи"),
-		),
-		tgbotapi.NewKeyboardButtonRow(
 			tgbotapi.NewKeyboardButton("⏰ Напоминания"),
-			tgbotapi.NewKeyboardButton("🔄 Новый диалог"),
 		),
 		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("🔄 Новый диалог"),
 			tgbotapi.NewKeyboardButton("❓ Помощь"),
 		),
 	)
 	keyboard.ResizeKeyboard = true
-	keyboard.InputFieldPlaceholder = "Напишите вопрос, /img или отправьте фото..."
+	keyboard.InputFieldPlaceholder = "Спросите что угодно, поищите билеты или /img..."
 	return keyboard
 }
 
@@ -3120,6 +3213,11 @@ func (b *Bot) replyHelp(chatID, userID int64) {
 	var sb strings.Builder
 	if !isAdmin {
 		sb.WriteString("<b>🤖 Личный ИИ-ассистент</b>\n\n")
+		sb.WriteString("<b>🔍 Поиск в интернете и мониторинг билетов:</b>\n")
+		sb.WriteString("• /search &lt;запрос&gt; — Найти актуальные цены, расписание, новости\n")
+		sb.WriteString("• /afisha — Подборка дешёвых билетов с выбором города и цены\n")
+		sb.WriteString("• /track — Ежедневные уведомления и ловец отказных билетов по ссылке\n")
+		sb.WriteString("• /parse &lt;URL&gt; — Парсинг цен, дат и наличия билетов по ссылке\n\n")
 		sb.WriteString("<b>🎨 Студия картинок и PDF:</b>\n")
 		sb.WriteString("• /studio — Открыть Студию (обсуждение, генерация, галерея)\n")
 		sb.WriteString("• /img &lt;описание&gt; — Создать картинку (можно править реплаем)\n")
@@ -3644,6 +3742,10 @@ func (b *Bot) processUserPendingInput(msg *IncomingMessage, text string) bool {
 		return true
 	}
 
+	if b.processParserMonitorPendingInput(msg, kind, text) {
+		return true
+	}
+
 	switch kind {
 	case "addtask":
 		author := msg.From.FirstName
@@ -3688,17 +3790,11 @@ func (b *Bot) processUserPendingInput(msg *IncomingMessage, text string) bool {
 	return false
 }
 
-// handleUserChatAI serves RoleUser via an isolated, tool-free Groq AI session (never root Antigravity/VPS/mail).
+// handleUserChatAI serves RoleUser via an isolated Groq AI session with real-time browser_search (never root Antigravity/VPS/mail).
 func (b *Bot) handleUserChatAI(chatID, userID int64, prompt string, replyToMsgID int) {
-	groqKey := ""
-	if b.cfg != nil {
-		groqKey = strings.TrimSpace(b.cfg.GroqAPIKey)
-	}
+	groqKey := b.getGroqKey()
 	if groqKey == "" {
-		groqKey = strings.TrimSpace(os.Getenv("GROQ_API_KEY"))
-	}
-	if groqKey == "" {
-		b.sendText(chatID, "🤖 ИИ-диалог временно недоступен. Вы можете пользоваться задачами (/todo, /addtask) и напоминаниями (/remind).")
+		b.sendText(chatID, "🤖 ИИ-диалог временно недоступен. Вы можете пользоваться задачами (/todo, /addtask), поиском билетов (/afisha) и напоминаниями (/remind).")
 		return
 	}
 
@@ -3727,59 +3823,69 @@ func (b *Bot) handleUserChatAI(chatID, userID int64, prompt string, replyToMsgID
 		tasksNote = "Текущие открытые задачи пользователя в чек-листе: " + strings.Join(openTasks, "; ") + "."
 	}
 
-	msgs := []map[string]string{
-		{
-			"role": "system",
-			"content": "Ты — дружелюбный и полезный личный ИИ-ассистент в Telegram. " +
-				"У тебя НЕТ доступа к серверу VPS, файловой системе, терминалу, VPN и почте администратора — если пользователь спрашивает про сервер, почту или админ-функции, вежливо скажи, что эти данные доступны только администратору. " +
-				"У пользователя есть личный чек-лист задач (/todo, /addtask, кнопка «📋 Задачи»), ежедневные напоминания (/remind ЧЧ:ММ текст, кнопка «⏰ Напоминания») и «🎨 Студия (Фото/PDF)» (/studio, /img, /pdf) для создания/редактирования картинок и сборки красивых PDF. Если пользователь просит нарисовать картинку или сделать PDF, подскажи команду /img, /pdf или кнопку «🎨 Студия (Фото/PDF)». " +
-				tasksNote + " Помогай с планами/roadmap, учёбой, разбором фото/текста, задачами и любыми вопросами. Пиши кратко и понятно на русском.",
-		},
-	}
-	msgs = append(msgs, hist...)
-	msgs = append(msgs, map[string]string{"role": "user", "content": prompt})
+	sysExtra := "Доступные пользователю возможности в этом боте:\n" +
+		"• Личный чек-лист (/todo, /addtask, «📋 Задачи») и напоминания (/remind ЧЧ:ММ текст, «⏰ Напоминания»).\n" +
+		"• «🔍 Поиск и Билеты» (/afisha, /track, /search) — прямой парсинг цен на билеты по городам, ежедневная подписка на дешёвые билеты и отслеживание отказных билетов по ссылке.\n" +
+		"• «🎨 Студия (Фото/PDF)» (/studio, /img, /pdf) — генерация/редактирование картинок и сборка PDF.\n" +
+		tasksNote + "\n"
 
-	payload, _ := json.Marshal(map[string]any{
-		"model":            "openai/gpt-oss-120b",
-		"messages":         msgs,
-		"max_tokens":       1600,
-		"temperature":      0.7,
-		"reasoning_effort": "low",
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Delayed 2s live timer so quick answers feel instant while web searches show ticking progress
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.groq.com/openai/v1/chat/completions", bytes.NewReader(payload))
+
+	start := time.Now()
+	doneCh := make(chan struct{})
+	var waitMu sync.Mutex
+	waitMsgID := 0
+	go func() {
+		delay := time.NewTimer(2 * time.Second)
+		defer delay.Stop()
+		select {
+		case <-doneCh:
+			return
+		case <-delay.C:
+		}
+		_ = b.sendTyping(chatID)
+		waitReq := tgbotapi.NewMessage(chatID, "🔎 <i>Ищу актуальную информацию...</i>\n⏱ <b>В работе: 2с</b>")
+		waitReq.ParseMode = "HTML"
+		if sent, err := b.api.Send(waitReq); err == nil {
+			waitMu.Lock()
+			waitMsgID = sent.MessageID
+			waitMu.Unlock()
+		}
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-doneCh:
+				return
+			case <-ticker.C:
+				_ = b.sendTyping(chatID)
+				waitMu.Lock()
+				id := waitMsgID
+				waitMu.Unlock()
+				if id > 0 {
+					edit := tgbotapi.NewEditMessageText(chatID, id, fmt.Sprintf("🔎 <i>Ищу актуальную информацию...</i>\n⏱ <b>В работе: %dс</b>", int(time.Since(start).Seconds())))
+					edit.ParseMode = "HTML"
+					_, _ = b.api.Send(edit)
+				}
+			}
+		}
+	}()
+
+	reply, err := b.runGroqWebSearch(ctx, hist, prompt, sysExtra, false)
+	close(doneCh)
+
+	waitMu.Lock()
+	delID := waitMsgID
+	waitMsgID = 0
+	waitMu.Unlock()
+	if delID > 0 {
+		_, _ = b.api.Request(tgbotapi.NewDeleteMessage(chatID, delID))
+	}
+
 	if err != nil {
-		b.sendText(chatID, "⚠️ Не удалось сформировать запрос к ИИ.")
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+groqKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "SuperBot-UserChat/1.0")
-
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
-	if err != nil {
-		b.sendText(chatID, "⚠️ Временная ошибка связи с ИИ. Попробуйте позже.")
-		return
-	}
-	defer resp.Body.Close()
-
-	var out struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&out) != nil || len(out.Choices) == 0 {
-		b.sendText(chatID, "⚠️ ИИ временно не ответил. Попробуйте повторить запрос.")
-		return
-	}
-
-	reply := strings.TrimSpace(thinkTagRe.ReplaceAllString(out.Choices[0].Message.Content, ""))
-	if reply == "" {
-		b.sendText(chatID, "⚠️ Получен пустой ответ. Попробуйте переформулировать.")
+		b.sendText(chatID, "⚠️ ИИ временно не ответил. Попробуйте повторить запрос или используйте кнопку «🔍 Поиск и Билеты».")
 		return
 	}
 
@@ -3795,5 +3901,15 @@ func (b *Bot) handleUserChatAI(chatID, userID int64, prompt string, replyToMsgID
 	b.userChatMu.Unlock()
 
 	formatted := formatter.ConvertMarkdownToTelegramHTML(reply)
-	b.sendHTMLChunked(chatID, formatted.HTMLText, nil, replyToMsgID)
+	var markup *tgbotapi.InlineKeyboardMarkup
+	if looksLikeTicketOrEventQuery(prompt) {
+		m := tgbotapi.NewInlineKeyboardMarkup(
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("🔔 Присылать дешёвые билеты", "pm_mon_city"),
+				tgbotapi.NewInlineKeyboardButtonData("🎭 Фильтр по городу/цене", "pm_find_city"),
+			),
+		)
+		markup = &m
+	}
+	b.sendHTMLChunked(chatID, formatted.HTMLText, markup, replyToMsgID)
 }

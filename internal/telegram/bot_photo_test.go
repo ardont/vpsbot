@@ -97,6 +97,9 @@ func TestHandleIncomingPhotoBurstNoOverwrite(t *testing.T) {
 		projMgr,
 		nil,
 	)
+	b.studioDir = filepath.Join(tmp, "studio")
+	b.monitorsFile = filepath.Join(tmp, "monitors.json")
+	b.sessionsFile = filepath.Join(tmp, "sessions.json")
 
 	const totalPhotos = 12
 	var wg sync.WaitGroup

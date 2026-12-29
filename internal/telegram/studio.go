@@ -1252,45 +1252,12 @@ func sanitizeStudioHTML(raw string, allowedAssets map[string]bool) string {
 }
 
 func callGroqChat(ctx context.Context, groqKey, model string, msgs []map[string]string, maxTokens int, temp float64) (string, error) {
-	payload, _ := json.Marshal(map[string]any{
-		"model":            model,
-		"messages":         msgs,
-		"max_tokens":       maxTokens,
-		"temperature":      temp,
-		"reasoning_effort": "low",
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, groqChatURL, bytes.NewReader(payload))
-	if err != nil {
-		return "", err
+	candidates := []groqCandidate{
+		{Model: model, UseSearch: false},
+		{Model: "openai/gpt-oss-20b", UseSearch: false},
+		{Model: "qwen/qwen3.8-27b", UseSearch: false},
 	}
-	req.Header.Set("Authorization", "Bearer "+groqKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "SuperBot-Studio/1.0")
-
-	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
-	}
-	var out struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(bodyBytes, &out); err != nil || len(out.Choices) == 0 {
-		return "", fmt.Errorf("некорректный ответ модели")
-	}
-	txt := strings.TrimSpace(thinkTagRe.ReplaceAllString(out.Choices[0].Message.Content, ""))
-	if txt == "" {
-		return "", fmt.Errorf("пустой ответ от модели")
-	}
-	return txt, nil
+	return callGroqWithFallback(ctx, groqKey, candidates, msgs, maxTokens, temp)
 }
 
 func generateImageOpenAI(ctx context.Context, apiKey, prompt string) ([]byte, string, error) {
