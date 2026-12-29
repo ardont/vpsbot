@@ -23,6 +23,7 @@ const (
 
 // User represents an authorized user in the system.
 type User struct {
+	ImageAccess string    `json:"image_access,omitempty"`
 	ID          int64     `json:"id"`
 	Username    string    `json:"username,omitempty"`
 	GitHubLogin string    `json:"github_login,omitempty"`
@@ -62,26 +63,39 @@ func NewStore(filePath string, defaultAdminID int64) (*Store, error) {
 	}
 
 	// Try reading existing file
-	if data, err := os.ReadFile(cleanPath); err == nil {
-		_ = json.Unmarshal(data, s)
+	data, err := os.ReadFile(cleanPath)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
 	}
-
-	if s.Users == nil {
-		s.Users = make(map[int64]*User)
+	needsSave := os.IsNotExist(err)
+	if !needsSave {
+		s.Users = nil
+		if err = json.Unmarshal(data, s); err != nil {
+			return nil, fmt.Errorf("read %s: %w", cleanPath, err)
+		}
+		if s.Users == nil {
+			return nil, fmt.Errorf("missing Users in %s", cleanPath)
+		}
+		for id, entry := range s.Users {
+			if entry == nil {
+				return nil, fmt.Errorf("null record %d in %s", id, cleanPath)
+			}
+		}
 	}
 	if s.Invites == nil {
 		s.Invites = make(map[string]*InviteCode)
 	}
-
 	// Guarantee default admin is always present and active without wiping username or GitHub binding.
 	if defaultAdminID > 0 {
 		if existing, ok := s.Users[defaultAdminID]; ok && existing != nil {
+			needsSave = needsSave || existing.ID != defaultAdminID || existing.Role != RoleAdmin || existing.CreatedAt.IsZero()
 			existing.ID = defaultAdminID
 			existing.Role = RoleAdmin
 			if existing.CreatedAt.IsZero() {
 				existing.CreatedAt = time.Now()
 			}
 		} else {
+			needsSave = true
 			s.Users[defaultAdminID] = &User{
 				ID:        defaultAdminID,
 				Role:      RoleAdmin,
@@ -90,7 +104,11 @@ func NewStore(filePath string, defaultAdminID int64) (*Store, error) {
 		}
 	}
 
-	_ = s.save()
+	if needsSave {
+		if err = s.save(); err != nil {
+			return nil, err
+		}
+	}
 	return s, nil
 }
 
@@ -167,6 +185,9 @@ func (s *Store) BindGitHubLogin(id int64, githubLogin string, role Role) error {
 	} else {
 		existing.GitHubLogin = githubLogin
 		if role != "" && id != s.adminID {
+			if existing.Role != role {
+				existing.ImageAccess = ""
+			}
 			existing.Role = role
 		}
 	}
@@ -183,9 +204,13 @@ func (s *Store) AddUser(id int64, username string, role Role) error {
 	}
 
 	var ghLogin string
+	var access string
 	createdAt := time.Now()
 	if prev, ok := s.Users[id]; ok && prev != nil {
 		ghLogin = prev.GitHubLogin
+		if role == RoleUser && prev.Role == role {
+			access = prev.ImageAccess
+		}
 		if username == "" {
 			username = prev.Username
 		}
@@ -198,6 +223,7 @@ func (s *Store) AddUser(id int64, username string, role Role) error {
 		ID:          id,
 		Username:    username,
 		GitHubLogin: ghLogin,
+		ImageAccess: access,
 		Role:        role,
 		CreatedAt:   createdAt,
 	}
@@ -303,13 +329,41 @@ func (s *Store) RedeemInvite(code string, userID int64, username string) error {
 }
 
 func (s *Store) save() error {
-	dir := filepath.Dir(s.filePath)
-	_ = os.MkdirAll(dir, 0750)
-
-	data, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(s.filePath, data, 0600)
+	return saveJSON(s.filePath, s)
 }
 
+// ImageAccess is independent of permission to manage the server.
+func (s *Store) ImageAccess(id int64) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if id > 0 && id == s.adminID {
+		return "both"
+	}
+	u := s.Users[id]
+	if u != nil && u.Role == RoleUser && u.ImageAccess != "" {
+		return u.ImageAccess
+	}
+	return "off"
+}
+
+func (s *Store) SetImageAccess(actor, id int64, access string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u := s.Users[id]
+	if actor <= 0 || actor != s.adminID || u == nil || u.Role != RoleUser {
+		return fmt.Errorf("нужен владелец и зарегистрированный обычный пользователь")
+	}
+	switch access {
+	case "openai", "gemini", "both", "off":
+	default:
+		return fmt.Errorf("выберите openai, gemini, both или off")
+	}
+	next := *u
+	next.ImageAccess = access
+	s.Users[id] = &next
+	if err := s.save(); err != nil {
+		s.Users[id] = u
+		return err
+	}
+	return nil
+}
