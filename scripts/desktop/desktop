@@ -1,0 +1,4 @@
+#!/bin/bash
+# Owner recipe. Use the same startup check as the laptop, discarding credentials.
+set -eu
+SSH_ORIGINAL_COMMAND=prepare /opt/karita-cloud/rdp-only >/dev/null

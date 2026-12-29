@@ -31,45 +31,47 @@ import (
 
 // Bot manages Telegram updates, user authorization, inline menus, and AI bridge.
 type Bot struct {
-	api             *tgbotapi.BotAPI
-	cfg             *config.Config
-	auth            *auth.Store
-	groups          *auth.GroupStore
-	sys             *sysinfo.SysInfo
-	cg              *cgroups.Manager
-	aiCli           *antigravity.Client
-	projMgr         *projects.Manager
-	hubCli          *learninghub.Client
-	hubAdmin        *learninghub.AdminClient
-	hydrogen        *learninghub.Hydrogen
-	deliveries      *learninghub.DeliveryJournal
-	learnPrefs      *learninghub.PrefsStore
+	deploy              deployment
+	desktops            desktopAccess
+	api                 *tgbotapi.BotAPI
+	cfg                 *config.Config
+	auth                *auth.Store
+	groups              *auth.GroupStore
+	sys                 *sysinfo.SysInfo
+	cg                  *cgroups.Manager
+	aiCli               *antigravity.Client
+	projMgr             *projects.Manager
+	hubCli              *learninghub.Client
+	hubAdmin            *learninghub.AdminClient
+	hydrogen            *learninghub.Hydrogen
+	deliveries          *learninghub.DeliveryJournal
+	learnPrefs          *learninghub.PrefsStore
 	learnStateMu        sync.Mutex
 	learnInputs         map[int64]*learnerPromptState
 	learnPending        map[int64]map[string]string
 	learnPendingActions map[string]*pendingHubAction
-	adminReportRefs map[string][2]string
-	adminModeMu     sync.RWMutex
-	adminMode       map[int64]string
-	sessions        map[int64]string
-	sessionsFile    string
-	sessMu          sync.RWMutex
-	userChatMu      sync.Mutex
-	userChats       map[int64][]map[string]string
-	userPending     map[int64]string
-	studioDir       string
-	studioMu        sync.Mutex
-	studioSessions  map[int64]*studioSession
-	monitorsFile    string
-	monitorsMu      sync.Mutex
-	monitors        map[string]*webMonitor
-	monitorDrafts   map[int64]*monitorWizardDraft
-	lastKbSent      sync.Map // map[int64]time.Time — throttle persistent keyboard resend
-	audioMu         sync.Mutex
-	audioBatches    map[int64]*audioBatchState
-	mediaGroups     map[string]*mediaGroupBuffer
-	photoMu         sync.Mutex
-	photoBatches    map[int64]*photoBatchBuffer
+	adminReportRefs     map[string][2]string
+	adminModeMu         sync.RWMutex
+	adminMode           map[int64]string
+	sessions            map[int64]string
+	sessionsFile        string
+	sessMu              sync.RWMutex
+	userChatMu          sync.Mutex
+	userChats           map[int64][]map[string]string
+	userPending         map[int64]string
+	studioDir           string
+	studioMu            sync.Mutex
+	studioSessions      map[int64]*studioSession
+	monitorsFile        string
+	monitorsMu          sync.Mutex
+	monitors            map[string]*webMonitor
+	monitorDrafts       map[int64]*monitorWizardDraft
+	lastKbSent          sync.Map // map[int64]time.Time — throttle persistent keyboard resend
+	audioMu             sync.Mutex
+	audioBatches        map[int64]*audioBatchState
+	mediaGroups         map[string]*mediaGroupBuffer
+	photoMu             sync.Mutex
+	photoBatches        map[int64]*photoBatchBuffer
 }
 
 var photoBatchDebounce = 3500 * time.Millisecond
@@ -198,6 +200,7 @@ func (b *Bot) setSession(userID int64, convID string) {
 
 // StartPolling starts listening for Telegram updates in a loop with native quote & reply decoding.
 func (b *Bot) StartPolling(ctx context.Context) error {
+	b.startDesktop(ctx)
 	log.Printf("[Telegram] Bot @%s started polling. Master Admin ID: %d", b.api.Self.UserName, b.cfg.TelegramAdminID)
 
 	// Start background reminder worker for group and personal schedules
@@ -566,6 +569,9 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		}
 
 		switch cmd {
+		case "/models", "/deploy", "/rdp":
+			b.accessCommand(msg, cmd, args)
+			return
 		case "/start", "/menu":
 			b.syncRoleCommands(msg.Chat.ID, userID)
 			if b.auth.IsAdmin(userID) {
@@ -640,6 +646,10 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			return
 
 		case "/setkey":
+			if msg.Chat.Type != "private" || msg.Chat.ID != userID || userID != b.cfg.TelegramAdminID {
+				b.sendText(msg.Chat.ID, "Только в личном чате владельца.")
+				return
+			}
 			if !b.checkAdmin(msg.Chat.ID, userID) {
 				return
 			}
@@ -662,7 +672,7 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 					b.cfg.OpenAIAPIKey = key
 				}
 				_ = appendOrUpdateEnv("/opt/superbot/.env", "OPENAI_API_KEY", key)
-				b.sendText(msg.Chat.ID, "✅ <b>Ключ OpenAI API успешно сохранен!</b>\nТеперь доступны генерация/редактирование картинок (<code>gpt-image-1</code>) в Студии и расшифровка аудио.")
+				b.sendText(msg.Chat.ID, "✅ <b>Ключ OpenAI API успешно сохранен!</b>\nТеперь доступны генерация/редактирование картинок (OpenAI Images) в Студии и расшифровка аудио.")
 			} else if provider == "gemini" {
 				os.Setenv("GEMINI_API_KEY", key)
 				_ = appendOrUpdateEnv("/opt/superbot/.env", "GEMINI_API_KEY", key)
@@ -1201,6 +1211,7 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 				b.sendText(msg.Chat.ID, fmt.Sprintf("❌ Ошибка: %s", err.Error()))
 				return
 			}
+			b.desktops.revoke(targetID)
 			b.sendText(msg.Chat.ID, fmt.Sprintf("🗑 Пользователь <code>%d</code> удален из системы.", targetID))
 
 		default:
@@ -2382,6 +2393,13 @@ func (b *Bot) syncRoleCommands(chatID, userID int64) {
 			{Command: "help", Description: "Справка"},
 		}
 	}
+	if chatID == userID && b.studioCanUse(userID) {
+		cmds = append(cmds, tgbotapi.BotCommand{Command: "models", Description: "Права на генерацию изображений"}, tgbotapi.BotCommand{Command: "rdp", Description: "Временный доступ к рабочему столу"})
+		if userID == b.cfg.TelegramAdminID {
+			cmds = append(cmds, tgbotapi.BotCommand{Command: "deploy", Description: "Развернуть на облачной машине"})
+		}
+	}
+
 	_, _ = b.api.Request(tgbotapi.NewSetMyCommandsWithScope(tgbotapi.NewBotCommandScopeChat(chatID), cmds...))
 }
 

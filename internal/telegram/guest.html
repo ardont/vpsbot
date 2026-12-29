@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Карита · Общий рабочий стол</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b1521;color:#eef6fa;font:16px/1.5 system-ui;display:flex;flex-direction:column;height:100dvh}
+header{padding:14px 4vw;border-bottom:1px solid #244150;color:#98e9d4;display:flex;gap:18px;align-items:center}
+button{color:#082823;background:#74e6c6;border:none;border-radius:10px;font:inherit;padding:.65rem 1.3rem;cursor:pointer}
+header button{margin-left:auto;font-size:14px}main{margin:auto;max-width:31rem;padding:2rem}p{color:#bed1dc}
+#desk{flex:1;min-height:0}h1{line-height:1.2;font-size:clamp(24px,6vw,36px)}[hidden]{display:none}
+</style>
+<header><strong>Карита</strong><span id="state">Гостевой вход</span><button hidden id="exit">Завершить</button></header>
+<main><h1>Общий рабочий стол</h1>
+<p id="info">Получите одноразовую ссылку в личном чате с Каритой по команде /rdp.</p>
+<button hidden id="join">Подключиться</button></main>
+<div hidden id="desk"></div>
+<script type="module">
+const el=id=>document.getElementById(id)
+const token=location.hash.slice(1)
+history.replaceState(null,'','/')
+const main=document.querySelector('main')
+if(/^[a-f0-9]{48}$/.test(token)){
+ el('info').textContent='Другие участники видят этот экран. Не вводите личные данные. Ссылка действует один раз, сеанс длится до 15 минут.'
+ el('join').hidden=false
+}
+el('join').onclick=async()=>{
+ el('join').hidden=true
+ el('info').textContent='Подключаемся к машине…'
+ const end=()=>{
+  main.hidden=false
+  el('desk').hidden=el('exit').hidden=true
+  el('desk').replaceChildren()
+  el('state').textContent='Нет подключения'
+  el('info').textContent='Сеанс завершён или машина недоступна. Для нового входа запросите приглашение у владельца.'
+ }
+ try{
+  const {default:RFB}=await import('/core/rfb.js')
+  const sock=new WebSocket('wss://'+location.host+'/session')
+  sock.binaryType='arraybuffer'
+  sock.onopen=()=>sock.send(token)
+  sock.onclose=end
+  sock.onmessage=({data})=>{
+   if(!['view','control'].includes(data)){sock.close();return}
+   sock.onmessage=null
+   main.hidden=true
+   el('desk').hidden=el('exit').hidden=false
+   const rfb=new RFB(el('desk'),sock)
+   rfb.scaleViewport=true
+   rfb.viewOnly=data==='view'
+   el('state').textContent=rfb.viewOnly?'Только просмотр':'Совместное управление'
+   rfb.addEventListener('disconnect',end)
+   el('exit').onclick=()=>rfb.disconnect()
+  }
+ }catch{end()}
+}
+</script>
+</html>
