@@ -14,11 +14,11 @@ import (
 )
 
 var (
-	ErrProjectNotFound   = errors.New("проект не найден")
-	ErrProjectExists     = errors.New("проект с таким именем уже существует")
-	ErrInvalidName       = errors.New("недопустимое имя проекта (допустимы латинские буквы, цифры, дефис и подчеркивание)")
-	ErrScheduleNotFound  = errors.New("задача расписания не найдена")
-	projectNameRegex     = regexp.MustCompile(`^[a-zA-Z0-9_\-\.]+$`)
+	ErrProjectNotFound  = errors.New("проект не найден")
+	ErrProjectExists    = errors.New("проект с таким именем уже существует")
+	ErrInvalidName      = errors.New("недопустимое имя проекта (допустимы латинские буквы, цифры, дефис и подчеркивание)")
+	ErrScheduleNotFound = errors.New("задача расписания не найдена")
+	projectNameRegex    = regexp.MustCompile(`^[a-zA-Z0-9_\-\.]+$`)
 )
 
 // FileInfo represents a file within the project directory.
@@ -32,16 +32,17 @@ type FileInfo struct {
 
 // CronJob represents a scheduled task for a project.
 type CronJob struct {
-	ID          string     `json:"id"`
-	CronExpr    string     `json:"cron_expr"`
-	Command     string     `json:"command"`
-	Description string     `json:"description"`
-	Type        string     `json:"type"` // "script" or "ai"
-	Enabled     bool       `json:"enabled"`
-	CreatedAt   time.Time  `json:"created_at"`
-	LastRunAt   *time.Time `json:"last_run_at,omitempty"`
-	LastStatus  string     `json:"last_status,omitempty"` // "ok", "error"
-	LastError   string     `json:"last_error,omitempty"`
+	ScriptDigest string     `json:"script_digest,omitempty"`
+	ID           string     `json:"id"`
+	CronExpr     string     `json:"cron_expr"`
+	Command      string     `json:"command"`
+	Description  string     `json:"description"`
+	Type         string     `json:"type"` // "script" or "ai"
+	Enabled      bool       `json:"enabled"`
+	CreatedAt    time.Time  `json:"created_at"`
+	LastRunAt    *time.Time `json:"last_run_at,omitempty"`
+	LastStatus   string     `json:"last_status,omitempty"` // "ok", "error"
+	LastError    string     `json:"last_error,omitempty"`
 }
 
 // Project stores all metadata, files path, and Antigravity conversation binding.
@@ -147,7 +148,7 @@ func (m *Manager) save() error {
 // CreateProject registers a new project, creates its folder, and updates projects.json.
 func (m *Manager) CreateProject(name, description string) (*Project, error) {
 	name = strings.TrimSpace(name)
-	if name == "" || !projectNameRegex.MatchString(name) || strings.Contains(name, "..") {
+	if name == "" || name == "." || !projectNameRegex.MatchString(name) || strings.Contains(name, "..") {
 		return nil, ErrInvalidName
 	}
 
@@ -194,7 +195,7 @@ func (m *Manager) GetProject(name string) (*Project, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	p, ok := m.data.Projects[name]
-	return p, ok
+	return snapshot(p), ok
 }
 
 // ListProjects returns all registered projects sorted by last activity (most recent first).
@@ -204,7 +205,7 @@ func (m *Manager) ListProjects() []*Project {
 
 	list := make([]*Project, 0, len(m.data.Projects))
 	for _, p := range m.data.Projects {
-		list = append(list, p)
+		list = append(list, snapshot(p))
 	}
 
 	sort.Slice(list, func(i, j int) bool {
@@ -250,7 +251,7 @@ func (m *Manager) GetUserActiveProject(userID int64) *Project {
 		return nil
 	}
 
-	return m.data.Projects[pName]
+	return snapshot(m.data.Projects[pName])
 }
 
 // SetUserActiveProject sets the current active project for a user. If projectName is empty, sets to global mode.
@@ -357,4 +358,13 @@ func (m *Manager) ListRunnableScripts(name string) ([]string, error) {
 		}
 	}
 	return scripts, nil
+}
+
+func snapshot(p *Project) *Project {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Schedules = append([]CronJob(nil), p.Schedules...)
+	return &cp
 }
