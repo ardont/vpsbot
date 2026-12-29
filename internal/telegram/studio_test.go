@@ -117,7 +117,7 @@ body { background: url("file:///etc/passwd"); }
 	}
 }
 
-func TestStudioGenerateFallbackAndReplyEditForRegularUser(t *testing.T) {
+func TestStudioGenerateAndReplyEditForGrantedUser(t *testing.T) {
 	origOpenAI := openAIBaseURL
 	origTick := studioTimerTick
 	studioTimerTick = 20 * time.Millisecond
@@ -165,7 +165,7 @@ func TestStudioGenerateFallbackAndReplyEditForRegularUser(t *testing.T) {
 			time.Sleep(55 * time.Millisecond) // allow timer ticker to tick at least once
 			var req map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			if req["model"] == "gpt-image-1" {
+			if req["model"] != imageModel() {
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write([]byte(`{"error":{"message":"Your organization must be verified to use the model gpt-image-1"}}`))
 				return
@@ -204,6 +204,9 @@ func TestStudioGenerateFallbackAndReplyEditForRegularUser(t *testing.T) {
 	learnerID := int64(1217766070)
 	b := newTestStudioBot(t, tgSrv, adminID, userID, learnerID)
 
+	if err := b.auth.SetImageAccess(adminID, userID, "openai"); err != nil {
+		t.Fatal(err)
+	}
 	// 1. Regular user runs /img
 	b.handleMessage(&IncomingMessage{
 		Message: tgbotapi.Message{
@@ -215,8 +218,8 @@ func TestStudioGenerateFallbackAndReplyEditForRegularUser(t *testing.T) {
 	})
 
 	mu.Lock()
-	if len(openAICalls) != 2 {
-		t.Fatalf("expected gpt-image-1 + dall-e-3 fallback calls, got %v", openAICalls)
+	if len(openAICalls) != 1 {
+		t.Fatalf("expected one generation request, got %v", openAICalls)
 	}
 	if editCount == 0 {
 		t.Fatalf("expected live timer to send at least 1 editMessageText tick, got %d", editCount)
