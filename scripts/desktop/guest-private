@@ -1,0 +1,11 @@
+#!/bin/bash
+# Return only the dedicated guest port to the tailnet.
+set -euo pipefail
+export PATH=/usr/bin:/bin
+timeout 20 tailscale serve --bg --https=8443 http://127.0.0.1:41487 </dev/null
+tailscale serve status --json | python3 -c '
+import json,sys
+cfg=json.load(sys.stdin)
+if any(k.endswith(":8443") and v for k,v in (cfg.get("AllowFunnel") or {}).items()):
+    sys.exit("Port is still public")
+'
