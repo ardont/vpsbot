@@ -23,12 +23,13 @@ const (
 
 // User represents an authorized user in the system.
 type User struct {
-	ImageAccess string    `json:"image_access,omitempty"`
-	ID          int64     `json:"id"`
-	Username    string    `json:"username,omitempty"`
-	GitHubLogin string    `json:"github_login,omitempty"`
-	Role        Role      `json:"role"`
-	CreatedAt   time.Time `json:"created_at"`
+	Features    FeaturePolicy `json:"features,omitempty"`
+	ImageAccess string        `json:"image_access,omitempty"`
+	ID          int64         `json:"id"`
+	Username    string        `json:"username,omitempty"`
+	GitHubLogin string        `json:"github_login,omitempty"`
+	Role        Role          `json:"role"`
+	CreatedAt   time.Time     `json:"created_at"`
 }
 
 // InviteCode represents a temporary access token for registration.
@@ -187,6 +188,7 @@ func (s *Store) BindGitHubLogin(id int64, githubLogin string, role Role) error {
 		if role != "" && id != s.adminID {
 			if existing.Role != role {
 				existing.ImageAccess = ""
+				existing.Features = FeaturePolicy{}
 			}
 			existing.Role = role
 		}
@@ -199,17 +201,23 @@ func (s *Store) AddUser(id int64, username string, role Role) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if id <= 0 || (id == s.adminID && role != RoleAdmin) {
+		return fmt.Errorf("недопустимый ID или роль владельца")
+	}
 	if role == "" {
 		role = RoleUser
 	}
 
+	original := s.Users[id]
 	var ghLogin string
 	var access string
+	var features FeaturePolicy
 	createdAt := time.Now()
 	if prev, ok := s.Users[id]; ok && prev != nil {
 		ghLogin = prev.GitHubLogin
 		if role == RoleUser && prev.Role == role {
 			access = prev.ImageAccess
+			features = prev.Features
 		}
 		if username == "" {
 			username = prev.Username
@@ -223,12 +231,20 @@ func (s *Store) AddUser(id int64, username string, role Role) error {
 		ID:          id,
 		Username:    username,
 		GitHubLogin: ghLogin,
-		ImageAccess: access,
-		Role:        role,
-		CreatedAt:   createdAt,
+		ImageAccess: access, Features: features,
+		Role:      role,
+		CreatedAt: createdAt,
 	}
 
-	return s.save()
+	if err := s.save(); err != nil {
+		if original == nil {
+			delete(s.Users, id)
+		} else {
+			s.Users[id] = original
+		}
+		return err
+	}
+	return nil
 }
 
 // RemoveUser deletes a user from the whitelist.
@@ -240,8 +256,15 @@ func (s *Store) RemoveUser(id int64) error {
 		return fmt.Errorf("нельзя удалить главного администратора системы")
 	}
 
+	old := s.Users[id]
 	delete(s.Users, id)
-	return s.save()
+	if err := s.save(); err != nil {
+		if old != nil {
+			s.Users[id] = old
+		}
+		return err
+	}
+	return nil
 }
 
 // GetUser returns user info if present in whitelist.
@@ -250,7 +273,8 @@ func (s *Store) GetUser(userID int64) *User {
 	defer s.mu.RUnlock()
 
 	if u, exists := s.Users[userID]; exists {
-		return u
+		copy := *u
+		return &copy
 	}
 	return nil
 }
@@ -262,7 +286,8 @@ func (s *Store) ListUsers() []*User {
 
 	list := make([]*User, 0, len(s.Users))
 	for _, u := range s.Users {
-		list = append(list, u)
+		copy := *u
+		list = append(list, &copy)
 	}
 	return list
 }
@@ -299,7 +324,7 @@ func (s *Store) RedeemInvite(code string, userID int64, username string) error {
 	defer s.mu.Unlock()
 
 	if prev, ok := s.Users[userID]; ok && prev != nil {
-		if prev.Role == RoleLearner || prev.Role == RoleJobseeker || prev.Role == RoleAdmin {
+		if prev.Role != "" {
 			return fmt.Errorf("для роли %s активация обычного инвайта запрещена", prev.Role)
 		}
 	}
