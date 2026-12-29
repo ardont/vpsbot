@@ -180,8 +180,12 @@ func TestWorkerProtocol(t *testing.T) {
 	if _, err := readAlbum(make([]string, 13)); err == nil {
 		t.Fatal("oversized album")
 	}
-	if err := os.WriteFile(filepath.Join(t.TempDir(), "photo.png"), makeTestPNG(t), 0600); err != nil {
+	path := filepath.Join(t.TempDir(), "photo.png")
+	if err := os.WriteFile(path, makeTestPNG(t), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if images, err := readAlbum([]string{path}); err != nil || len(images) != 1 {
+		t.Fatal("valid album rejected", err)
 	}
 }
 func TestWorkerPhotoPDF(t *testing.T) {
@@ -193,5 +197,20 @@ func TestWorkerPhotoPDF(t *testing.T) {
 	var out bytes.Buffer
 	if err := Worker(bytes.NewReader(data), &out); err != nil || !bytes.HasPrefix(out.Bytes(), []byte("%PDF-")) {
 		t.Fatal(err)
+	}
+}
+
+func TestLocalPhotoSandbox(t *testing.T) {
+	if os.Getenv("KARITA_PRIVATE_PHOTOS") != "1" {
+		t.Skip("requires configured systemd service")
+	}
+	b := panelFixture(t)
+	path := filepath.Join(t.TempDir(), "photo.png")
+	if err := os.WriteFile(path, makeTestPNG(t), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := b.photoJob(2, "pdf", []string{path, path})
+	if err != nil || !bytes.HasPrefix(out, []byte("%PDF-")) {
+		t.Fatal("isolated photo job failed", err)
 	}
 }

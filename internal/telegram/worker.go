@@ -54,14 +54,27 @@ func Worker(in io.Reader, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-c", photoHelper)
-		cmd.Stdin = bytes.NewReader(data)
-		cmd.Stdout = out
-		return cmd.Run()
+		return runPhotos(data, out, false)
 	}
 	return errors.New("invalid operation")
+}
+
+func runPhotos(data []byte, out io.Writer, isolate bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-c", photoHelper)
+	if isolate {
+		// Private photo jobs must not inherit the bot's credentials, network or
+		// memory budget. Only the image payload crosses the process boundary.
+		cmd = exec.CommandContext(ctx, "/usr/bin/systemd-run", "--quiet", "--pipe", "--wait", "--collect", "--expand-environment=no",
+			"-p", "DynamicUser=yes", "-p", "PrivateTmp=yes", "-p", "PrivateNetwork=yes", "-p", "PrivateDevices=yes", "-p", "ProtectHome=yes",
+			"-p", "InaccessiblePaths=/opt", "-p", "ProtectSystem=strict", "-p", "NoNewPrivileges=yes", "-p", "ProtectProc=invisible",
+			"-p", "MemoryMax=380M", "-p", "TasksMax=12", "-p", "RuntimeMaxSec=60", "/usr/bin/python3", "-I", "-c", photoHelper)
+	}
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
+	cmd.Stdin = bytes.NewReader(data)
+	cmd.Stdout = out
+	return cmd.Run()
 }
 
 type boundedOutput struct {
@@ -189,10 +202,17 @@ func readAlbum(paths []string) ([][]byte, error) {
 }
 
 var localPhotoSlot = make(chan struct{}, 1)
+var allPhotoSlots = make(chan struct{}, 2)
 
 func (b *Bot) photoJob(uid int64, kind string, paths []string) ([]byte, error) {
 	if !b.auth.Allows(uid, "photos") || (kind == "pdf" && !b.auth.Allows(uid, "pdf")) {
 		return nil, errors.New("доступ закрыт")
+	}
+	select {
+	case allPhotoSlots <- struct{}{}:
+		defer func() { <-allPhotoSlots }()
+	default:
+		return nil, errors.New("обработка фото занята, повторите чуть позже")
 	}
 	images, err := readAlbum(paths)
 	if err != nil {
@@ -215,7 +235,7 @@ func (b *Bot) photoJob(uid int64, kind string, paths []string) ([]byte, error) {
 		return nil, err
 	}
 	out := &boundedOutput{remaining: 30 << 20}
-	if Worker(bytes.NewReader(data), struct{ io.Writer }{out}) != nil {
+	if runPhotos(data, struct{ io.Writer }{out}, os.Getenv("KARITA_PRIVATE_PHOTOS") == "1") != nil {
 		return nil, errors.New("проверьте формат фотографий или уменьшите подборку")
 	}
 	return out.Bytes(), nil

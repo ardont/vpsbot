@@ -10,7 +10,8 @@ from PIL import Image, ImageOps
 Image.MAX_IMAGE_PIXELS = 20_000_000
 request = json.load(sys.stdin)
 images, texts = [], []
-assert 1 <= len(request["Photos"]) <= 12
+if not 1 <= len(request["Photos"]) <= 12:
+    raise ValueError("invalid album")
 for encoded in request["Photos"]:
     data = base64.b64decode(encoded, validate=True)
     with Image.open(io.BytesIO(data), formats=["JPEG", "PNG", "WEBP"]) as src:
@@ -35,6 +36,7 @@ for encoded in request["Photos"]:
             texts.append(result.stdout.decode("utf-8").strip()[:12000])
         else:
             raise ValueError("invalid operation")
+        page.close()
 
 if images:
     output = io.BytesIO()
