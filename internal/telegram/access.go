@@ -34,6 +34,9 @@ func (b *Bot) accessCommand(msg *IncomingMessage, cmd string, args []string) {
 	case "/models":
 		if len(args) == 0 {
 			info := fmt.Sprintf("Ваш доступ к изображениям: <b>%s</b>\nOpenAI (%s) %s · Gemini %s\n/studio — выбрать модель, /img — создать изображение.", html.EscapeString(b.auth.ImageAccess(id)), html.EscapeString(imageModel()), keyStatus(b.getOpenAIKey()), keyStatus(b.getGeminiKey()))
+			if b.ownerImages(id) {
+				info = "<b>ChatGPT · доступ владельца</b>\nСоздание и правки через Codex включены. Расходуется лимит аккаунта.\n/img — создать · /studio — открыть галерею\n\n<b>Ключи API для команды</b>\nOpenAI " + keyStatus(b.getOpenAIKey()) + " · Gemini " + keyStatus(b.getGeminiKey())
+			}
 			if !owner {
 				info += "\n\n<b>Ваши инструменты</b>"
 				for _, f := range toolsList {
@@ -69,15 +72,31 @@ func (b *Bot) accessCommand(msg *IncomingMessage, cmd string, args []string) {
 		if owner && len(args) > 0 && (args[0] == "close" || args[0] == "revoke") {
 			b.approval.invalidate()
 		}
-		if owner && len(args) == 2 && args[0] == "control" {
-			target, err := strconv.ParseInt(args[1], 10, 64)
-			if err == nil && target > 0 {
-				b.askOwner(id, 0, panelAction{"guest", "control", target}, fmt.Sprintf("<code>%d</code>\n", target)+screenWarning("control"))
+		if owner && (len(args) == 2 || len(args) == 3) {
+			duration := b.desktops.defaultTime()
+			if len(args) == 3 {
+				duration = parseMinutes(args[2])
+				if duration == 0 {
+					b.sendText(id, "Укажите от 1 до 1440 минут.")
+					return
+				}
+			}
+			if args[0] == "control" {
+				target, err := strconv.ParseInt(args[1], 10, 64)
+				if err != nil || target <= 0 || target == id || !b.studioCanUse(target) {
+					b.sendText(id, "Проверьте ID и роль гостя.")
+					return
+				}
+				b.askGuest(id, 0, target, "control", duration)
+				return
+			}
+			if args[0] == "link" && args[1] == "control" {
+				b.askGuest(id, 0, id, "control", duration)
 				return
 			}
 		}
-		if owner && len(args) == 2 && args[0] == "link" && args[1] == "control" {
-			b.askOwner(id, 0, panelAction{"link", "control", id}, screenWarning("control"))
+		if owner && len(args) == 0 {
+			b.guestPanel(id, 0)
 			return
 		}
 		b.desktopCommand(id, owner, args)

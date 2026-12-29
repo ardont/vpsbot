@@ -278,6 +278,9 @@ func (b *Bot) startReminderWorker(ctx context.Context) {
 			nowMSK := time.Now().In(mskLoc)
 			due := b.groups.GetDueReminders(nowMSK)
 			for _, d := range due {
+				if d.ChatID > 0 && b.auth.Paused(d.ChatID) {
+					continue
+				}
 				msgText := fmt.Sprintf(
 					"⏰ <b>Напоминание:</b>\n\n📌 %s",
 					html.EscapeString(d.Text),

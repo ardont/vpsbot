@@ -13,9 +13,15 @@ func (b *Bot) albumButtons(id int64) []buttons {
 	if !b.auth.Allows(id, "photos") {
 		return nil
 	}
-	r := row(btn("Текст с фото", "st_ocr"))
+	var r buttons
+	if b.auth.Allows(id, "ocr") {
+		r = append(r, btn("Текст с фото", "st_ocr"))
+	}
 	if b.auth.Allows(id, "pdf") {
 		r = append(r, btn("Фото → PDF", "st_album_pdf"))
+	}
+	if len(r) == 0 {
+		return nil
 	}
 	return []buttons{r}
 }

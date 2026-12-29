@@ -5,6 +5,10 @@ import "fmt"
 // Old accounts keep local tools. Sending photos to another machine requires
 // an explicit grant. This policy never turns a user into an administrator.
 type FeaturePolicy struct {
+	Paused     bool `json:"paused,omitempty"`
+	NoChat     bool `json:"no_chat,omitempty"`
+	NoEdit     bool `json:"no_edit,omitempty"`
+	NoOCR      bool `json:"no_ocr,omitempty"`
 	NoSearch   bool `json:"no_search,omitempty"`
 	NoMonitors bool `json:"no_monitors,omitempty"`
 	NoStudio   bool `json:"no_studio,omitempty"`
@@ -16,6 +20,14 @@ type FeaturePolicy struct {
 
 func (p *FeaturePolicy) flag(name string) (*bool, bool) {
 	switch name {
+	case "access":
+		return &p.Paused, true
+	case "chat":
+		return &p.NoChat, true
+	case "edit":
+		return &p.NoEdit, true
+	case "ocr":
+		return &p.NoOCR, true
 	case "search":
 		return &p.NoSearch, true
 	case "monitor":
@@ -48,7 +60,7 @@ func (s *Store) Allows(id int64, feature string) bool {
 	if id == s.adminID {
 		return true
 	}
-	return *flag != invert
+	return !u.Features.Paused && *flag != invert
 }
 
 func (s *Store) SetFeature(actor, id int64, feature string, enabled bool) error {
@@ -70,4 +82,11 @@ func (s *Store) SetFeature(actor, id int64, feature string, enabled bool) error 
 		return err
 	}
 	return nil
+}
+
+func (s *Store) Paused(id int64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	u := s.Users[id]
+	return u != nil && u.Role == RoleUser && u.Features.Paused && id != s.adminID
 }

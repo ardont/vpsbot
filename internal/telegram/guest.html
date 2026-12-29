@@ -51,7 +51,7 @@ button:focus-visible{outline:3px solid white;outline-offset:4px}
 <h1>Общий рабочий стол</h1>
 <p id="info" aria-live="polite">Попросите владельца пригласить вас. Затем отправьте <code>/rdp</code> Карите в личном чате и откройте полученную ссылку.</p>
 <button hidden id="join">Подключиться →</button>
-<div class="note">Один вход <span>•</span> 5 минут на вход <span>•</span> Сеанс до 15 минут</div>
+<div class="note">Одноразовая ссылка <span>•</span> 5 минут на вход</div>
 </main>
 <div hidden id="desk"></div>
 <script type="module">
@@ -82,10 +82,19 @@ el('join').onclick=async()=>{
  }
  try{
   const {default:RFB}=await import('/core/rfb.js')
-  sock=new WebSocket('wss://'+location.host+'/session')
+  sock=new WebSocket('wss://'+location.host+'/session?clock=1')
   sock.binaryType='arraybuffer'
   sock.onopen=()=>{sock.send(token);token=''}
   sock.onclose=end
+  let until=0
+  // Keep the gateway's timer frames out of noVNC's binary decoder.
+  sock.addEventListener('message',event=>{
+   if(typeof event.data!=='string'||!/^clock:[0-9]+$/.test(event.data))return
+   event.stopImmediatePropagation()
+   const next=Date.now()+Number(event.data.slice(6))
+   if(until&&next-until>30000)el('state').textContent=el('state').dataset.mode+' · продлено'
+   until=next
+  },true)
   sock.onmessage=({data})=>{
    if(!['view','control'].includes(data)){end();return}
    sock.onmessage=null
@@ -96,12 +105,15 @@ el('join').onclick=async()=>{
     const rfb=new RFB(el('desk'),sock)
     rfb.scaleViewport=true
     rfb.viewOnly=data==='view'
-    el('state').textContent=rfb.viewOnly?'Только просмотр':'Управление'
-    const until=Date.now()+900000
+    el('state').dataset.mode=el('state').textContent=rfb.viewOnly?'Только просмотр':'Управление'
+
     const tick=()=>{
+     if(!until){el('clock').textContent='…';return}
      const left=Math.max(0,Math.ceil((until-Date.now())/1000))
-     el('clock').textContent=Math.floor(left/60)+':'+String(left%60).padStart(2,'0')
-     if(left===0)end()
+     const two=n=>String(n).padStart(2,'0')
+     el('clock').textContent=(left>=3600?Math.floor(left/3600)+':':'')+two(Math.floor(left/60)%60)+':'+two(left%60)
+     el('clock').style.color=left<120?'#ffcd90':''
+     // Only the server closes a session, including after a late extension.
     }
     tick()
     interval=setInterval(tick,1000)

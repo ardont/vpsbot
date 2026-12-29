@@ -273,6 +273,12 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 
 	isGroup := msg.Chat.IsGroup() || msg.Chat.IsSuperGroup() || msg.Chat.Type == "group" || msg.Chat.Type == "supergroup"
 
+	if b.auth.Paused(userID) {
+		if !isGroup {
+			b.sendText(userID, "Доступ временно приостановлен владельцем. Ваши настройки сохранены.")
+		}
+		return
+	}
 	// 1. Group Message Handling
 	if isGroup {
 		// Register group in store (defaults to safe admin_only mode if new)
@@ -604,6 +610,20 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		}
 	}
 
+	// Do not forward explicit script requests to the general VPS assistant.
+	if name, ok := scriptRequest(text); ok {
+		if !b.ownerChat(userID, msg.Chat) {
+			b.sendText(msg.Chat.ID, "Скрипты запускает владелец в личном чате.")
+			return
+		}
+		active := b.projMgr.GetUserActiveProject(userID)
+		if active == nil {
+			b.sendText(userID, "Сначала выберите проект в /projects и загрузите файл.")
+			return
+		}
+		b.handleRunScript(userID, userID, active.Name, name, false)
+		return
+	}
 	// If Admin is currently in explicit Learning mode, route learning buttons & free text to Hydrogen (never Engineer!)
 	if b.auth.IsAdmin(userID) && b.isAdminLearningMode(userID) && !strings.HasPrefix(text, "/") {
 		b.handleLearningSessionMessage(msg, true)
@@ -1468,6 +1488,10 @@ func (b *Bot) flushPhotoBatch(key photoKey) {
 		return
 	}
 
+	if b.auth.IsAuthorized(grp.UserID) && !b.auth.Allows(grp.UserID, "ocr") {
+		b.sendText(grp.ChatID, "Распознавание текста отключено. Для работы с фотографиями откройте /studio.")
+		return
+	}
 	var prompt strings.Builder
 	if grp.ReplyCtx != "" {
 		prompt.WriteString(grp.ReplyCtx)
@@ -1839,6 +1863,10 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 	userID := cb.From.ID
 	msgID := cb.Message.MessageID
 
+	if b.auth.Paused(userID) {
+		answerCb("Доступ приостановлен", true)
+		return
+	}
 	if b.panelCallback(cb, answerCb) {
 		return
 	}
@@ -3903,6 +3931,10 @@ func (b *Bot) processUserPendingInput(msg *IncomingMessage, text string) bool {
 
 // handleUserChatAI serves RoleUser via an isolated Groq AI session with real-time browser_search (never root Antigravity/VPS/mail).
 func (b *Bot) handleUserChatAI(chatID, userID int64, prompt string, replyToMsgID int) {
+	if b.auth.IsAuthorized(userID) && !b.auth.Allows(userID, "chat") {
+		b.sendText(chatID, closedText)
+		return
+	}
 	groqKey := b.getGroqKey()
 	if groqKey == "" {
 		b.sendText(chatID, "🤖 ИИ-диалог временно недоступен. Вы можете пользоваться задачами (/todo, /addtask), поиском билетов (/afisha) и напоминаниями (/remind).")

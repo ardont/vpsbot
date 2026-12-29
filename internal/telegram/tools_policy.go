@@ -16,6 +16,12 @@ func (b *Bot) toolAllowed(chat, id int64, code string) bool {
 		if !b.auth.Allows(id, "studio") || b.loadStudioSession(id).invalid {
 			return false
 		}
+		if strings.HasPrefix(code, "st_edit") && !b.auth.Allows(id, "edit") {
+			return false
+		}
+		if code == "st_ocr" && !b.auth.Allows(id, "ocr") {
+			return false
+		}
 		if strings.Contains(code, "pdf") && !strings.HasPrefix(code, "st_pdf_tog:") && !b.auth.Allows(id, "pdf") {
 			return false
 		}
@@ -28,7 +34,7 @@ func (b *Bot) toolAllowed(chat, id int64, code string) bool {
 			return false
 		}
 		switch strings.SplitN(code, ":", 2)[0] {
-		case "pm_mon_city", "pm_new_url", "pm_new_web", "pm_sched", "pm_list", "pm_run", "pm_tog", "pm_del":
+		case "pm_follow", "pm_mon_city", "pm_new_url", "pm_new_web", "pm_sched", "pm_list", "pm_run", "pm_tog", "pm_del":
 			b.loadMonitors()
 			return !b.monitorsInvalid && b.monitorAllowed(id)
 		}

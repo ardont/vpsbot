@@ -205,7 +205,7 @@ var localPhotoSlot = make(chan struct{}, 1)
 var allPhotoSlots = make(chan struct{}, 2)
 
 func (b *Bot) photoJob(uid int64, kind string, paths []string) ([]byte, error) {
-	if !b.auth.Allows(uid, "photos") || (kind == "pdf" && !b.auth.Allows(uid, "pdf")) {
+	if !b.auth.Allows(uid, "photos") || (kind == "ocr" && !b.auth.Allows(uid, "ocr")) || (kind == "pdf" && !b.auth.Allows(uid, "pdf")) {
 		return nil, errors.New("доступ закрыт")
 	}
 	select {

@@ -114,13 +114,15 @@ type webMonitor struct {
 }
 
 type monitorWizardDraft struct {
-	Flow     string // "search" or "monitor"
-	CitySlug string
-	CityName string
-	Category string
-	MaxPrice int
-	Keyword  string
-	TimeMSK  string
+	ParsedURL, Reference string
+	ValidUntil           time.Time
+	Flow                 string // "search" or "monitor"
+	CitySlug             string
+	CityName             string
+	Category             string
+	MaxPrice             int
+	Keyword              string
+	TimeMSK              string
 }
 
 func (b *Bot) monitorsFilePath() string {
@@ -509,6 +511,7 @@ var (
 )
 
 func stripTagsAndNorm(s string) string {
+	s = hiddenHTML.ReplaceAllString(s, " ")
 	s = reHTMLTags.ReplaceAllString(s, " ")
 	s = html.UnescapeString(s)
 	return strings.TrimSpace(reSpaceRun.ReplaceAllString(s, " "))
@@ -863,6 +866,11 @@ func inspectPageSnapshot(rawHTML string, statusCode int) pageSnapshot {
 		snap.Status = fmt.Sprintf("Защита сайта / CAPTCHA (HTTP %d)", statusCode)
 		return snap
 	}
+	if statusCode < 200 || statusCode >= 300 {
+		snap.Blocked = true
+		snap.Status = fmt.Sprintf("Сайт вернул HTTP %d. Наличие не подтверждено.", statusCode)
+		return snap
+	}
 	if tm := reTitleTag.FindStringSubmatch(rawHTML); len(tm) > 1 {
 		snap.Title = stripTagsAndNorm(tm[1])
 	}
@@ -876,6 +884,10 @@ func inspectPageSnapshot(rawHTML string, statusCode int) pageSnapshot {
 			prices = append(prices, v)
 		}
 	}
+	structured, stock := structuredOffers(rawHTML)
+	if len(structured) > 0 || (stock != nil && !*stock) {
+		prices = structured
+	}
 	sort.Ints(prices)
 	if len(prices) > 0 {
 		snap.MinPrice = prices[0]
@@ -884,8 +896,11 @@ func inspectPageSnapshot(rawHTML string, statusCode int) pageSnapshot {
 
 	soldOut := strings.Contains(lowPlain, "билетов нет") || strings.Contains(lowPlain, "билеты распроданы") || strings.Contains(lowPlain, "нет в наличии")
 	snap.Available = (len(prices) > 0 && !soldOut) || strings.Contains(lowPlain, "купить билет")
-	if soldOut && len(prices) == 0 {
+	if soldOut {
 		snap.Available = false
+	}
+	if stock != nil {
+		snap.Available = *stock
 	}
 
 	seenSess := make(map[string]bool)
@@ -1013,7 +1028,7 @@ func (b *Bot) executeMonitorCheck(ctx context.Context, m *webMonitor, forceRepor
 		}
 		snap := b.page(ctx, m.UserID, raw, code)
 		// Fallback to headless blood-browser if plain HTTP returned a JS shell without prices/content
-		if !snap.Blocked && (len(snap.Prices) == 0 || looksLikeEmptyJSApp(raw)) {
+		if !snap.Blocked && len(snap.Prices) == 0 && (!snap.Available || looksLikeEmptyJSApp(raw)) {
 			if rendered, rErr := fetchRenderedHTMLWithBloodBrowser(ctx, m.TargetURL, true); rErr == nil && len(rendered) > 0 {
 				rSnap := b.page(ctx, m.UserID, rendered, http.StatusOK)
 				if !rSnap.Blocked && (rSnap.Available || len(rSnap.Prices) > len(snap.Prices) || len(rSnap.Sessions) > len(snap.Sessions)) {
@@ -1022,12 +1037,6 @@ func (b *Bot) executeMonitorCheck(ctx context.Context, m *webMonitor, forceRepor
 			}
 		}
 		updated.LastStatus = snap.Status
-		updated.LastDigest = snap.Digest
-		avail := snap.Available
-		updated.LastAvailable = &avail
-		if snap.MinPrice > 0 {
-			updated.LastMinPrice = snap.MinPrice
-		}
 		if snap.Blocked {
 			if forceReport {
 				return fmt.Sprintf("⚠️ %s\n🔗 %s", html.EscapeString(snap.Status), html.EscapeString(m.TargetURL)), updated
@@ -1035,8 +1044,14 @@ func (b *Bot) executeMonitorCheck(ctx context.Context, m *webMonitor, forceRepor
 			return "", updated
 		}
 
+		updated.LastDigest = snap.Digest
+		avail := snap.Available
+		updated.LastAvailable = &avail
+		if snap.MinPrice > 0 {
+			updated.LastMinPrice = snap.MinPrice
+		}
 		appeared := (m.LastAvailable != nil && !*m.LastAvailable && snap.Available)
-		priceDropped := (m.LastMinPrice > 0 && snap.MinPrice > 0 && snap.MinPrice < m.LastMinPrice)
+		priceDropped := (snap.Available && m.LastMinPrice > 0 && snap.MinPrice > 0 && snap.MinPrice < m.LastMinPrice)
 		underThreshold := (m.MaxPrice > 0 && snap.Available && snap.MinPrice > 0 && snap.MinPrice <= m.MaxPrice && (m.LastMinPrice == 0 || snap.MinPrice < m.LastMinPrice || (m.LastAvailable != nil && !*m.LastAvailable)))
 
 		if !forceReport && !appeared && !priceDropped && !underThreshold {
@@ -1323,6 +1338,15 @@ func (b *Bot) handleParserMonitorCallback(cb *tgbotapi.CallbackQuery, answerCb f
 		b.showParserMonitorHome(chatID, userID, msgID)
 		return true
 
+	case strings.HasPrefix(data, "pm_follow:"):
+		d := b.getDraft(userID)
+		if d == nil || d.Reference == "" || d.Reference != strings.TrimPrefix(data, "pm_follow:") || time.Now().After(d.ValidUntil) {
+			answerCb("Ссылка устарела. Проверьте страницу ещё раз.", true)
+			return true
+		}
+		answerCb("", false)
+		b.subscribePage(chatID, userID, d.ParsedURL, 0)
+		return true
 	case data == "pm_ask_web":
 		answerCb("", false)
 		b.promptUserInput(chatID, userID, "pm_web_search", "🌐 <b>Что найти в интернете?</b>\nНапишите вопрос или запрос (например: <i>постановки театров Казани на завтра до 2000 рублей</i> или <i>расписание Сапсана на завтра</i>).")
@@ -1330,7 +1354,7 @@ func (b *Bot) handleParserMonitorCallback(cb *tgbotapi.CallbackQuery, answerCb f
 
 	case data == "pm_ask_parse":
 		answerCb("", false)
-		b.promptUserInput(chatID, userID, "pm_parse_url", "🕸 <b>Пришлите публичную ссылку для парсинга</b> (<code>https://...</code>):\nИзвлеку цены, даты/сеансы и наличие билетов (при необходимости подключу headless <code>blood-browser</code>).")
+		b.promptUserInput(chatID, userID, "pm_parse_url", "<b>Проверить сайт</b>\nПришлите общедоступную ссылку. Я проверю стоимость, даты и наличие. После проверки можно включить уведомления одним нажатием.")
 		return true
 
 	case data == "pm_find_city":
@@ -1605,6 +1629,7 @@ func (b *Bot) runInstantURLParse(chatID, userID int64, rawURL string, replyToMsg
 	}
 	targetURL := u.String()
 	var outHTML string
+	loaded := false
 	b.runWithLiveTimer(chatID, replyToMsgID, "Проверяю цены и даты…", func(updateLabel func(string)) {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
@@ -1615,8 +1640,8 @@ func (b *Bot) runInstantURLParse(chatID, userID int64, rawURL string, replyToMsg
 		}
 		snap := b.page(ctx, userID, raw, code)
 		engine := "HTTP-парсер"
-		if !snap.Blocked && (len(snap.Prices) == 0 || looksLikeEmptyJSApp(raw)) {
-			updateLabel("🕸 Рендерю JS через Blood Browser...")
+		if !snap.Blocked && len(snap.Prices) == 0 && (!snap.Available || looksLikeEmptyJSApp(raw)) {
+			updateLabel("Проверяю данные после загрузки страницы…")
 			if rendered, rErr := fetchRenderedHTMLWithBloodBrowser(ctx, targetURL, true); rErr == nil && len(rendered) > 0 {
 				rSnap := b.page(ctx, userID, rendered, http.StatusOK)
 				if !rSnap.Blocked && (rSnap.Available || len(rSnap.Prices) > len(snap.Prices) || len(rSnap.Sessions) > len(snap.Sessions)) {
@@ -1630,6 +1655,7 @@ func (b *Bot) runInstantURLParse(chatID, userID int64, rawURL string, replyToMsg
 			outHTML = fmt.Sprintf("⚠️ %s\n🔗 %s", html.EscapeString(snap.Status), html.EscapeString(targetURL))
 			return
 		}
+		loaded = true
 		var sb strings.Builder
 		sb.WriteString(fmt.Sprintf("🕸 <b>Результат парсинга</b> (<i>%s</i>)\n\n", engine))
 		if snap.Title != "" {
@@ -1655,12 +1681,18 @@ func (b *Bot) runInstantURLParse(chatID, userID int64, rawURL string, replyToMsg
 		sb.WriteString("\n🔗 " + html.EscapeString(targetURL))
 		outHTML = sb.String()
 	})
-	markup := tgbotapi.NewInlineKeyboardMarkup(
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🎟 Следить за ценой по ссылке", "pm_new_url"),
-			tgbotapi.NewInlineKeyboardButtonData("🏠 Меню поиска", "pm_home"),
-		),
-	)
+	if !b.toolAllowed(chatID, userID, "pm_home") {
+		return
+	}
+	rows := []buttons{row(btn("Другая ссылка", "pm_ask_parse"), btn("‹ Поиск", "pm_home"))}
+	if loaded && b.toolAllowed(chatID, userID, "pm_follow") {
+		if nonce := newSecret(); nonce != "" {
+			ref := nonce[:16]
+			b.setDraft(userID, &monitorWizardDraft{ParsedURL: targetURL, Reference: ref, ValidUntil: time.Now().Add(15 * time.Minute)})
+			rows = append([]buttons{row(btn("🔔 Следить за этой страницей", "pm_follow:"+ref))}, rows...)
+		}
+	}
+	markup := tgbotapi.NewInlineKeyboardMarkup(rows...)
 	b.sendHTMLChunked(chatID, outHTML, &markup, replyToMsgID)
 }
 
@@ -1761,29 +1793,8 @@ func (b *Bot) processParserMonitorPendingInput(msg *IncomingMessage, kind, text 
 		if len(parts) > 1 {
 			maxPrice = parsePriceInt(parts[1])
 		}
-		b.loadMonitors()
-		id := fmt.Sprintf("m%d", time.Now().UnixNano())
-		m := &webMonitor{
-			ID:           id,
-			UserID:       userID,
-			ChatID:       chatID,
-			Kind:         "url",
-			Enabled:      true,
-			TargetURL:    targetURL,
-			MaxPrice:     maxPrice,
-			ScheduleMode: "interval",
-			IntervalMin:  60,
-			CreatedAt:    time.Now(),
-		}
-		b.monitorsMu.Lock()
-		stored := *m
-		b.monitors[id] = &stored
-		b.saveMonitorsLocked()
-		b.monitorsMu.Unlock()
-		b.sendText(chatID, "🎟 <b>Ловец билетов по ссылке включён!</b>\nПроверяю каждые 60 мин и сразу сообщу, если появятся отказные билеты или снизится цена. Запускаю первую проверку...")
-		b.runMonitorNowAsync(chatID, m)
+		b.subscribePage(chatID, userID, targetURL, maxPrice)
 		return true
-
 	case "pm_new_web":
 		q := strings.TrimSpace(text)
 		b.loadMonitors()
@@ -1810,4 +1821,39 @@ func (b *Bot) processParserMonitorPendingInput(msg *IncomingMessage, kind, text 
 	}
 
 	return false
+}
+
+func (b *Bot) subscribePage(chatID, userID int64, targetURL string, maxPrice int) {
+	if !b.toolAllowed(chatID, userID, "pm_new_url") {
+		return
+	}
+	b.loadMonitors()
+	id := fmt.Sprintf("m%d", time.Now().UnixNano())
+	m := &webMonitor{
+		ID:           id,
+		UserID:       userID,
+		ChatID:       chatID,
+		Kind:         "url",
+		Enabled:      true,
+		TargetURL:    targetURL,
+		MaxPrice:     maxPrice,
+		ScheduleMode: "interval",
+		IntervalMin:  60,
+		CreatedAt:    time.Now(),
+	}
+	b.monitorsMu.Lock()
+	for _, current := range b.monitors {
+		if current != nil && current.UserID == userID && current.Kind == "url" && current.TargetURL == targetURL && current.MaxPrice == maxPrice {
+			b.monitorsMu.Unlock()
+			b.sendText(chatID, "Такая подписка уже есть. Управление — /track → Мои.")
+			return
+		}
+	}
+	stored := *m
+	b.monitors[id] = &stored
+	b.saveMonitorsLocked()
+	b.monitorsMu.Unlock()
+	b.sendText(chatID, "🎟 <b>Ловец билетов по ссылке включён!</b>\nПроверяю каждые 60 мин и сразу сообщу, если появятся отказные билеты или снизится цена. Запускаю первую проверку...")
+	b.runMonitorNowAsync(chatID, m)
+
 }

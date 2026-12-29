@@ -68,7 +68,7 @@ var toolsList = []struct{ key, label string }{
 	{"search", "Поиск и сайты"}, {"monitor", "Подписки"},
 	{"studio", "Студия"}, {"photos", "Входящие фото"},
 	{"pdf", "Создание PDF"}, {"media", "Файлы и звук"},
-	{"cloud", "Обработка в облаке"},
+	{"ocr", "Текст с фото"}, {"edit", "Правки ИИ"}, {"chat", "Чат с ИИ"}, {"cloud", "Облако"},
 }
 
 func mark(enabled bool) string {
@@ -96,6 +96,9 @@ func (b *Bot) people(id int64, mid, page int) {
 	labels := map[auth.Role]string{auth.RoleUser: "Пользователь", auth.RoleAdmin: "Админ", auth.RoleLearner: "Ученик", auth.RoleJobseeker: "Вакансии"}
 	for _, u := range users[page*size : min(len(users), page*size+size)] {
 		label := labels[u.Role]
+		if b.auth.Paused(u.ID) {
+			label = "Пауза"
+		}
 		if u.ID == id {
 			label = "Владелец"
 		}
@@ -124,6 +127,11 @@ func (b *Bot) person(id int64, mid int, target int64) {
 	suffix := ":" + strconv.FormatInt(target, 10)
 	title := fmt.Sprintf("<b>%s</b>  ·  %s\nID  <code>%d</code>", html.EscapeString(userLabel(u)), html.EscapeString(string(u.Role)), target)
 	rows := []buttons{}
+	if b.auth.Paused(target) {
+		title += "\n\n<b>Доступ на паузе</b>\nПрава и подписки сохранены. После возобновления доступ к экрану выдаётся отдельно."
+		b.card(id, mid, title, row(btn("▶ Возобновить доступ", "k:set"+suffix+":access:true")), row(btn("‹ Команда", "k:people")))
+		return
+	}
 	if target == id {
 		title += "\n\nВладелец управляет всеми разделами."
 	} else {
@@ -141,15 +149,14 @@ func (b *Bot) person(id int64, mid int, target int64) {
 		if b.studioCanUse(target) {
 			rows = append(rows, row(btn("👁 Просмотр", "k:view"+suffix), btn("🖱 Управление", "k:control"+suffix)), row(btn("Закрыть доступ к экрану", "k:revoke"+suffix)))
 		}
-		rows = append(rows, row(btn("Изменить роль", "k:role"+suffix)))
+		if u.Role == auth.RoleUser {
+			rows = append(rows, row(btn("Роль", "k:role"+suffix), btn("⏸ Пауза", "k:set"+suffix+":access:false")))
+		} else {
+			rows = append(rows, row(btn("Изменить роль", "k:role"+suffix)))
+		}
 	}
 	rows = append(rows, row(btn("‹ Команда", "k:people"), btn("В меню", "menu_main")))
 	b.card(id, mid, title, rows...)
-}
-
-func (b *Bot) guestPanel(id int64, mid int) {
-	text := "<b>Общий рабочий стол</b>\nВход в течение 5 минут  ·  Сеанс до 15 минут\n\n" + b.desktops.list() + "\n\nДля зарегистрированного гостя выберите человека в команде. Ссылку без регистрации может открыть первый получивший её."
-	b.card(id, mid, text, row(btn("Выбрать человека", "k:people")), row(btn("Ссылка · смотреть", "k:linkview"), btn("Управлять", "k:linkcontrol")), row(btn("Обновить", "k:guests"), btn("Закрыть всем", "k:close")), row(btn("‹ Машина", "k:machine"), btn("В меню", "menu_main")))
 }
 
 func (b *Bot) askOwner(id int64, mid int, a panelAction, warning string) {
@@ -221,7 +228,45 @@ func (b *Bot) panelCallback(cb *tg.CallbackQuery, answer func(string, bool)) boo
 		b.desktops.revokeAll()
 		b.guestPanel(id, mid)
 	case "linkview", "linkcontrol":
-		b.askOwner(id, mid, panelAction{"link", strings.TrimPrefix(op, "link"), id}, screenWarning(strings.TrimPrefix(op, "link"))+"\nСсылка без регистрации заменит предыдущую ссылку владельца.")
+		b.askGuest(id, mid, id, strings.TrimPrefix(op, "link"), b.desktops.defaultTime())
+	case "duration":
+		if len(parts) == 5 && (target == id || b.studioCanUse(target)) {
+			b.askGuest(id, mid, target, parts[3], parseMinutes(parts[4]))
+		}
+	case "default":
+		if len(parts) == 3 && !b.desktops.saveDefault(parseMinutes(parts[2])) {
+			b.sendText(id, "Не удалось сохранить время. Проверьте /rdp.")
+			return true
+		}
+		value := b.desktops.defaultTime()
+		rows := durationRows(value, "k:default:")
+		rows = append(rows, row(btn("‹ Гостевой доступ", "k:guests")))
+		b.card(id, mid, "<b>Новые сеансы  ·  "+durationLabel(value)+"</b>\n\nВыберите время для будущих приглашений. Действующие ссылки сохранят свой срок. Точное время от 1 до 1440 минут можно задать командой <code>/rdp default 45</code>.", rows...)
+	case "session":
+		b.sessionCard(id, mid, target)
+	case "more":
+		if len(parts) != 5 || len(parts[3]) != 16 || !b.desktops.extend(target, parts[3], parseMinutes(parts[4])) {
+			b.sendText(id, extendError)
+			return true
+		}
+		b.sessionCard(id, mid, target)
+	case "stop":
+		if len(parts) == 4 && len(parts[3]) == 16 {
+			b.approval.invalidate()
+			b.desktops.stopRevision(target, parts[3])
+		}
+		b.guestPanel(id, mid)
+	case "scripts", "plans":
+		active := b.projMgr.GetUserActiveProject(id)
+		if active == nil {
+			b.card(id, mid, "<b>Сначала выберите проект</b>\nСоздайте проект или откройте существующий. После выбора используйте /run или /cron.", row(btn("Проекты", "menu_projects"), btn("‹ Машина", "k:machine")))
+			return true
+		}
+		if op == "plans" {
+			b.showProjectSchedules(id, mid, active.Name)
+		} else {
+			b.showProjectScripts(id, mid, active.Name)
+		}
 	case "machine", "probe":
 		b.machinePanel(id, mid, op == "probe")
 	case "deploy":
@@ -265,6 +310,10 @@ func (b *Bot) panelCallback(cb *tg.CallbackQuery, answer func(string, bool)) boo
 			if err != nil {
 				return true
 			}
+			if u.Features.Paused && parts[3] != "access" {
+				b.person(id, mid, target)
+				return true
+			}
 			if enabled && parts[3] == "cloud" {
 				b.askOwner(id, mid, panelAction{"cloud", "", target}, fmt.Sprintf("Разрешить обработку фото и страниц пользователя <code>%d</code> на общей машине agent? Доверяйте только проверенным операторам этой машины.", target))
 				return true
@@ -278,13 +327,18 @@ func (b *Bot) panelCallback(cb *tg.CallbackQuery, answer func(string, bool)) boo
 				b.approval.invalidate()
 				b.clearUserPending(target)
 				b.setDraft(target, nil)
+				if parts[3] == "access" {
+					b.desktops.revoke(target)
+				}
 				if parts[3] == "studio" {
 					b.setStudioActive(target, false)
 				}
 			}
 			b.person(id, mid, target)
 		case "view", "control":
-			b.askOwner(id, mid, panelAction{"guest", op, target}, fmt.Sprintf("Пользователь <code>%d</code>\n", target)+screenWarning(op))
+			if b.studioCanUse(target) {
+				b.askGuest(id, mid, target, op, b.desktops.defaultTime())
+			}
 		case "revoke":
 			b.approval.invalidate()
 			b.desktops.revoke(target)
@@ -322,13 +376,8 @@ func (b *Bot) applyOwner(id int64, mid int, a panelAction) {
 		err = b.auth.SetImageAccess(id, target, a.value)
 	case "cloud":
 		err = b.auth.SetFeature(id, target, "cloud", true)
-	case "guest", "link":
-		args := []string{a.value, strconv.FormatInt(target, 10)}
-		if a.kind == "link" {
-			args = []string{"link", a.value}
-		}
-		b.desktopCommand(id, true, args)
-		b.guestPanel(id, mid)
+	case "timed":
+		b.guestAction(id, mid, a)
 		return
 	case "script":
 		b.executeCloudScript(id, mid, a.value)
