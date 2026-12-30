@@ -56,11 +56,26 @@ dialog::backdrop{background:#030912aa}
 #transfer button{border-radius:9px}
 #transfer textarea{display:block}
 #transfer small{margin:2px 0 6px}
-#transfer #fileStatus:not(:empty){margin-top:7px}
-#filePane{margin:12px 0 16px;padding-bottom:12px;border-bottom:1px solid #ffffff20}
-#filePane small,#fileStatus{display:block;color:#a8bed2;font-size:13px;overflow-wrap:anywhere}
-#filePane #folder{color:#92efd7;background:#0a1a29;padding:8px 12px;border-radius:8px;font-size:14px;overflow-wrap:anywhere}
-.download{display:block;color:#91e7cf;overflow-wrap:anywhere;margin:7px 0}
+#transfer{width:min(94vw,540px)}
+#transfer summary{cursor:pointer;font-weight:650}
+#transfer #fileStatus:not(:empty),#fileHelp{margin:12px 0;background:#0b1c2b;border-radius:10px;padding:10px 12px}
+#transfer #fileStatus[data-error]{color:#ffbda8}
+#filePane,#fileHelp{margin:12px 0 14px;padding-bottom:14px;border-bottom:1px solid #ffffff20;clear:both}
+#filePane small,#fileStatus,#fileHelp{display:block;color:#b5ccdc;font-size:13px;overflow-wrap:anywhere}
+#filePane .strip{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+#filePane .strip small{margin:0}
+#transfer #choose{width:100%;margin:12px 0 4px;padding:16px 8px;border:1px dashed #70d7ba;color:var(--mint);background:#123a3c}
+#transfer #choose span{display:block;font:400 13px system-ui;color:#c1dfdf;margin-top:5px}
+#transfer #choose:hover,#transfer #choose.drag{background:#1b5150}
+#transfer .link{color:var(--mint);background:none;padding:4px 0;font-weight:500;font-size:13px;margin:0;text-align:left}
+#transfer .link:hover{text-decoration:underline}
+#filePane #folder{font-size:13px;overflow-wrap:anywhere;color:#b5ccdc;margin:0 0 6px}
+#filePane .from{margin:10px 0 2px;display:flex;gap:8px;flex-wrap:wrap}
+#filePane .from button{flex:auto;margin:0}
+#downloads{max-height:140px;overflow:auto}
+.download,#fileHelp a{display:block;color:var(--mint);overflow-wrap:anywhere;margin-top:6px;font-size:14px}
+#progress{accent-color:var(--mint);display:block;width:100%;height:7px}
+@media(max-width:440px){#transfer{padding:14px}#transfer #cliptitle{font-size:19px}}
 #transfer button{overflow-wrap:anywhere;max-width:100%}
 #transfer p{margin:8px 0;font-size:14px}
 #toast{position:fixed;bottom:15px;left:50%;transform:translateX(-50%);background:#123548;color:white;border:1px solid #496375;border-radius:12px;padding:8px 16px;z-index:5;pointer-events:none}
@@ -122,22 +137,27 @@ header.live{padding:7px 12px;gap:8px;flex-wrap:wrap}
 </dialog>
 <dialog id="transfer" aria-labelledby="cliptitle">
 <button id="back" class="secondary">К столу ↗</button><strong id="cliptitle">Буфер обмена</strong>
+<div id="fileHelp" hidden><span id="fileReason"></span>
+<a hidden id="ownerEntry" target="_blank" rel="noopener noreferrer">Открыть личный вход владельца в Telegram ↗</a></div>
 <section id="filePane" hidden>
-<strong>Файлы</strong>
-<p>Перетащите файлы на экран или вставьте через Ctrl+V. Папка на машине</p>
-<p id="folder"></p>
+<div class="strip"><strong>На машину</strong><small>До 16 файлов по 32 МБ</small></div>
 <input id="pickFiles" type="file" multiple hidden>
-<button id="choose">Выбрать файлы</button> <button id="getFiles" class="secondary">С машины</button>
-<small>До 16 файлов за раз · до 32 МБ каждый</small>
-<p>Для скачивания нажмите Ctrl+C на удалённом столе. После копирования мышью нажмите «С машины».</p>
-<button id="dest" class="secondary" hidden>Выбрать папку на устройстве</button>
+<button id="choose">↑ Выбрать на устройстве<span>Или перетащите сюда файлы · Ctrl+V</span></button>
+<button id="openFolder" class="link">Открыть папку на машине ↗</button>
+<p id="folder"></p>
+<div class="strip"><strong>С машины</strong><button id="dest" class="link" hidden>Выбрать папку на устройстве</button></div>
+<div class="from"><button id="pickRemote">↓ Выбрать на машине</button>
+<button id="getFiles" class="secondary">Забрать из буфера</button></div>
+<small>Можно выделить файлы на столе и нажать Ctrl+C.</small>
 <div role="status" id="fileStatus"></div><div id="downloads"></div>
+<progress hidden id="progress" aria-label="Передано"></progress>
 </section>
-<strong>Текст</strong>
+<details id="textPane" open><summary>Текст</summary>
 <p>Вставьте текст для отправки или получите его со стола.</p>
 <textarea rows="3" spellcheck="false" id="value" aria-label="Текст для переноса" placeholder="Текст до 256 КБ"></textarea>
 <button id="pull">С машины</button> <button id="push">На машину</button> <button id="copy" class="secondary">Копировать себе</button>
 <p id="status" role="status"></p>
+</details>
 </dialog>
 <script type="module">
 const el=id=>document.getElementById(id)
@@ -232,24 +252,45 @@ function attachInternet(sock,signal){
   el('internet').onclick=ask.onclick=panel.onclose=null
  })
 }
-function attachFiles(sock,signal,send,read,justCopied){
+function attachFiles(sock,signal,send,read,justCopied,canTransfer,bot){
  const pane=el('filePane'), status=el('fileStatus'), picker=el('pickFiles'), list=el('downloads')
+ const help=el('fileHelp'), reason=el('fileReason'), entry=el('ownerEntry'), progress=el('progress')
+ help.hidden=false
+ reason.textContent=canTransfer?'Подключаем передачу файлов…':'В гостевом буфере доступен только текст. Для файлов попросите личный стол. Если вы владелец, отправьте Карите /rdp me.'
+ if(!canTransfer&&/^[a-zA-Z0-9_]{5,32}$/.test(bot)){
+  entry.href='https://t.me/'+bot+'?start=rdpme'
+  entry.hidden=false
+ }
  const limit=32*1024*1024
- let folder='', target=null, receive=null, busy=false, acknowledgements=0
+ let folder='', target=null, receive=null, busy=false, acknowledgements=0, picking=false
  const paths=new Map()
  const good=name=>typeof name==='string' && name.trim()===name && name!=='' && !name.startsWith('.') && !/[\\/:*?"<>|\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(name) && new TextEncoder().encode(name).length<=210
- const say=message=>{status.textContent=message;if(!dialog.open)toast(message)}
- const error=message=>{say(message);if(!dialog.open)dialog.showModal()}
- const percent=(n,total)=>Math.round(n*100/Math.max(1,total))+'%'
+ const say=message=>{
+  if(signal.aborted)return
+  progress.hidden=true;status.removeAttribute('data-error');status.textContent=message
+  if(!dialog.open)toast(message)
+ }
+ const error=message=>{
+  if(signal.aborted)return
+  picking=false
+  if(!folder){help.hidden=false;reason.textContent=message}
+  if(!dialog.open)dialog.showModal()
+  say(message);status.setAttribute('data-error','')
+ }
+ const advance=(name,n,total)=>{
+  progress.hidden=false;progress.max=total||1;progress.value=n
+  status.removeAttribute('data-error')
+  status.textContent=name+' · '+Math.round(n*100/progress.max)+'%'
+ }
  const frame=obj=>send(JSON.stringify(obj))
  const upload=async batch=>{
   if(!folder||signal.aborted)return
-  if(busy)return say('Дождитесь окончания отправки')
+  if(busy||acknowledgements)return say('Дождитесь окончания отправки')
   if(!batch.length||batch.length>16)return error('Выберите от 1 до 16 файлов.')
   if(batch.some(file=>!good(file.name)||file.size>limit))return error('Проверьте имена файлов и размер до 32 МБ каждый.')
   busy=true
   try{
-   for(const file of batch){
+   for(const [index,file] of batch.entries()){
     frame({f:'start',name:file.name,size:file.size})
     for(let n=0;n<file.size;n+=49152){
      while(sock.bufferedAmount>300000&&!signal.aborted)await new Promise(r=>setTimeout(r,35))
@@ -258,7 +299,7 @@ function attachFiles(sock,signal,send,read,justCopied){
      let binary=''
      for(let pos=0;pos<bytes.length;pos+=8192)binary+=String.fromCharCode(...bytes.subarray(pos,pos+8192))
      frame({f:'chunk',data:btoa(binary)})
-     status.textContent='На машину · '+file.name+' · '+percent(n+bytes.length,file.size)
+     advance('На машину · '+(index+1)+' из '+batch.length+' · '+file.name,n+bytes.length,file.size)
     }
     acknowledgements++
     frame({f:'end'})
@@ -275,7 +316,7 @@ function attachFiles(sock,signal,send,read,justCopied){
   a.className='download'
   list.prepend(a)
   paths.set(a,a.href)
-  if(paths.size>8){
+  if(paths.size>16){
    const old=paths.keys().next().value
    URL.revokeObjectURL(paths.get(old));paths.delete(old);old.remove()
   }
@@ -316,50 +357,90 @@ function attachFiles(sock,signal,send,read,justCopied){
  el('choose').onclick=()=>picker.click()
  picker.onchange=()=>{upload(Array.from(picker.files));picker.value=''}
  el('getFiles').onclick=()=>{status.textContent='';read()}
+ el('pickRemote').onclick=()=>{
+  if(!folder)return
+  picking=true
+  dialog.close()
+  frame({f:'pick'})
+  toast('На удалённом столе выберите файлы и нажмите «Скачать».')
+ }
+ el('openFolder').onclick=()=>{
+  if(!folder)return
+  dialog.close()
+  frame({f:'open'})
+ }
  window.addEventListener('paste',e=>{
   if(el('web').open||!folder||!e.clipboardData?.files.length)return
   e.preventDefault();e.stopImmediatePropagation()
   upload(Array.from(e.clipboardData.files))
  },{capture:true,signal})
- window.addEventListener('dragover',e=>{if(folder&&e.dataTransfer.types.includes('Files'))e.preventDefault()},{signal})
- window.addEventListener('drop',e=>{
-  if(el('web').open||!folder||!e.dataTransfer.files.length)return
+ window.addEventListener('dragover',e=>{
+  if(!e.dataTransfer.types.includes('Files'))return
   e.preventDefault()
+  e.dataTransfer.dropEffect=folder?'copy':'none'
+  if(folder)el('choose').classList.add('drag')
+ },{signal})
+ window.addEventListener('dragleave',()=>el('choose').classList.remove('drag'),{signal})
+ window.addEventListener('drop',e=>{
+  el('choose').classList.remove('drag')
+  if(!e.dataTransfer.files.length)return
+  e.preventDefault()
+  if(el('web').open)return
+  if(!folder){if(!dialog.open)dialog.showModal();return}
   upload(Array.from(e.dataTransfer.files))
  },{signal})
  signal.addEventListener('abort',()=>{
   pane.hidden=true;receive=target=null;folder=''
+  entry.hidden=help.hidden=progress.hidden=true
+  entry.removeAttribute('href')
+  el('textPane').open=true
+  el('dest').textContent='Выбрать папку на устройстве'
+  el('clip').textContent='Буфер'
+  el('folder').textContent=status.textContent=''
   for(const url of paths.values())URL.revokeObjectURL(url)
   paths.clear();list.replaceChildren()
  })
  return {
   enabled:()=>!!folder,
+  offline:()=>{
+   folder='';pane.hidden=true;receive=null;acknowledgements=0;picking=false
+   help.hidden=false
+   reason.textContent='Буфер отключился. Закройте панель и откройте её снова.'
+  },
   event:msg=>{
-   if(msg.f==='ready'&&/^[a-zA-Z0-9_-]{1,70}$/.test(msg.name)){
+   if(canTransfer&&msg.f==='ready'&&/^[a-zA-Z0-9_-]{1,70}$/.test(msg.name)){
     folder=msg.name
     pane.hidden=false
+    help.hidden=true
+    if(!dialog.open)el('textPane').open=false
     el('folder').textContent='Рабочий стол / Карита / '+folder
     el('cliptitle').textContent='Буфер обмена'
     el('clip').textContent='Буфер и файлы'
-    status.textContent=window.showDirectoryPicker?'Для автоматического сохранения выберите папку на устройстве.':'Файлы с машины попадают в загрузки браузера.'
+    status.textContent='Файлы сохранятся в загрузках браузера.'
     return
    }
    if(msg.f==='error'){acknowledgements=0;receive=null;error(msg.message);return}
    if(!folder)return
-   if(msg.f==='offer'){
-    if((justCopied()||target&&document.hasFocus())&&!dialog.open)read()
-    else say('Файл в буфере · нажмите «С машины»')
+   if(msg.f==='cancel'){
+    picking=false
+    if(!dialog.open)dialog.showModal()
+    say('Выбор отменён.')
+   }else if(msg.f==='offer'){
+    if(!picking&&(justCopied()||target&&document.hasFocus())&&!dialog.open)read()
+    else say('Файл в буфере · нажмите «Забрать из буфера»')
    }else if(msg.f==='saved'){
     acknowledgements=Math.max(0,acknowledgements-1)
     say('На машине · '+folder+' / '+msg.name)
    }else if(msg.f==='start' && good(msg.name)&&Number.isSafeInteger(msg.size)&&msg.size>=0&&msg.size<=limit){
+    if(picking&&!dialog.open)dialog.showModal()
+    picking=false
     receive={name:msg.name,size:msg.size,chunks:[],bytes:0}
    }else if(msg.f==='chunk'&&receive){
     const bytes=Uint8Array.from(atob(msg.data),c=>c.charCodeAt(0))
     receive.bytes+=bytes.length
     if(receive.bytes>receive.size){receive=null;return}
     receive.chunks.push(bytes)
-    status.textContent='С машины · '+receive.name+' · '+percent(receive.bytes,receive.size)
+    advance('С машины · '+receive.name,receive.bytes,receive.size)
    }else if(msg.f==='abort'){receive=null}
    else if(msg.f==='end'&&receive){
     const done=receive
@@ -369,7 +450,7 @@ function attachFiles(sock,signal,send,read,justCopied){
   }
  }
 }
-function attachClipboard(rfb,sock,signal){
+function attachClipboard(rfb,sock,signal,kind,bot,mode){
  const value=el('value'), status=el('status')
  let paste=false, shiftPaste=false, copyUntil=0, fetching=false, manual=false
  const send=message=>{if(sock.readyState===1)sock.send('clip:'+message)}
@@ -384,14 +465,18 @@ function attachClipboard(rfb,sock,signal){
   status.textContent='Передаём…'
  }
  const pull=()=>{fetching=true;status.textContent='Читаем буфер…';send('null')}
- const files=attachFiles(sock,signal,send,pull,()=>Date.now()<copyUntil)
+ const files=attachFiles(sock,signal,send,pull,()=>Date.now()<copyUntil,kind==='owner'||mode.startsWith('desk'),bot)
  const copy=async text=>{
   if(!text)return panel('В буфере нет текста.')
   try{await navigator.clipboard.writeText(text);toast('Скопировано на устройство');status.textContent='Скопировано на устройство'}
-  catch{panel('Выделенный текст можно скопировать через Ctrl+C.');value.value=text;value.focus();value.select()}
+  catch{el('textPane').open=true;panel('Выделенный текст можно скопировать через Ctrl+C.');value.value=text;value.focus();value.select()}
  }
  el('clip').hidden=false
- el('clip').onclick=()=>panel()
+ let retry=false
+ el('clip').onclick=()=>{
+  if(retry){retry=false;send('watch')}
+  panel()
+ }
  el('pull').onclick=pull
  el('copy').onclick=()=>copy(value.value)
  el('push').onclick=()=>push(value.value)
@@ -401,7 +486,7 @@ function attachClipboard(rfb,sock,signal){
   if(typeof e.data!=='string'||!e.data.startsWith('clip:'))return
   e.stopImmediatePropagation()
   const msg=e.data.slice(5)
-  if(msg==='offline'){paste=fetching=false;toast('Буфер недоступен. Повторите попытку.');status.textContent='Не удалось подключить буфер.';return}
+  if(msg==='offline'){paste=fetching=false;retry=true;files.offline();toast('Буфер недоступен. Откройте панель ещё раз.');return}
   const text=JSON.parse(msg)
   if(text&&typeof text==='object'){
    if(['error','start','saved'].includes(text.f)){fetching=false;status.textContent=''}
@@ -417,7 +502,13 @@ function attachClipboard(rfb,sock,signal){
     rfb.sendKey(0xffe3,'ControlLeft',false)
    }else{manual=true;toast('Текст на машине · Ctrl+V');status.textContent='Вернитесь к столу и нажмите Ctrl+V.'}
    paste=false
-  }else if(fetching){fetching=false;if(!text&&!el('filePane').hidden)el('fileStatus').textContent='Скопируйте файл или изображение на столе и повторите.';value.value=text||'';status.textContent=text?'Нажмите «Копировать себе».':'Не найдено текста или доступных файлов. Скопируйте ещё раз.'}
+  }else if(fetching){
+   fetching=false
+   if(text&&dialog.open)el('textPane').open=true
+   if(!text&&files.enabled())el('fileStatus').textContent='Скопируйте файл или изображение на столе и повторите.'
+   value.value=text||''
+   status.textContent=text?'Нажмите «Копировать себе».':'Не найдено текста или доступных файлов. Скопируйте ещё раз.'
+  }
   else if(text && Date.now()<copyUntil && document.hasFocus()){copyUntil=0;copy(text)}
  },{capture:true,signal})
  send('watch')
@@ -445,7 +536,7 @@ function attachClipboard(rfb,sock,signal){
   try{
    const text=await navigator.clipboard.readText()
    if(!signal.aborted)push(text,true)
-  }catch{if(!signal.aborted){panel('Браузер ограничил вставку. Вставьте текст сюда и нажмите «На машину».');value.focus()}}
+  }catch{if(!signal.aborted){el('textPane').open=true;panel('Браузер ограничил вставку. Вставьте текст сюда и нажмите «На машину».');value.focus()}}
  },{capture:true,signal})
 }
 const show=(title,info,note)=>{
@@ -584,7 +675,7 @@ join.onclick=async()=>{
     }
     tick()
     interval=setInterval(tick,1000)
-    rfb.addEventListener('connect',()=>{connected=true;clearTimeout(timer);if(!rfb.viewOnly)attachClipboard(rfb,sock,active.signal)})
+    rfb.addEventListener('connect',()=>{connected=true;clearTimeout(timer);if(!rfb.viewOnly)attachClipboard(rfb,sock,active.signal,kind,bot,data)})
     rfb.addEventListener('disconnect',()=>end(1006))
     el('exit').onclick=()=>{end(1000);rfb.disconnect()}
    }catch{end()}

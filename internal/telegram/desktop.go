@@ -288,9 +288,9 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 			b.sendText(id, "Не удалось создать ссылку.")
 			return
 		}
-		msg := tgbotapi.NewMessage(id, fmt.Sprintf("Общий экран · %s. Гость сообщит вам число со страницы. Отправьте его Карите, только если ожидаете этого гостя. Вход в течение 5 минут, сеанс %s. В режиме control доступны терминал и файлы. Отозвать — /rdp revoke %d\n%s", modeLabel(mode), durationLabel(duration), id, link))
+		msg := tgbotapi.NewMessage(id, fmt.Sprintf("Гостевой вход · %s. Передача файлов через буфер выключена. Для собственного входа с файлами отправьте /rdp me.\n\nГость сообщит вам число со страницы. Отправьте его Карите, только если ожидаете этого гостя. Вход в течение 5 минут, сеанс %s. В режиме control доступны терминал и файлы. Отозвать — /rdp revoke %d\n%s", modeLabel(mode), durationLabel(duration), id, link))
 		msg.DisableWebPagePreview = true
-		msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(row(tgbotapi.NewInlineKeyboardButtonURL("Открыть рабочий стол", link)))
+		msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(row(tgbotapi.NewInlineKeyboardButtonURL("Гостевая ссылка", link)), row(btn("🖥 Мой экран с файлами", "k:self")))
 		if _, err := b.api.Send(msg); err != nil {
 			d.revoke(id)
 		}
@@ -548,6 +548,13 @@ func (b *Bot) serveGuest(w http.ResponseWriter, r *http.Request, origin, executa
 				if _, err = clipboard.Write(line); err != nil {
 					clipboard.Close()
 					clipboard = nil
+					// Only retry a watch on a closed pipe. Never replay a file chunk.
+					if len(line) == 0 {
+						clipboard = openClip(ctx, executable, b.desktops.clipCommand(id, ctx), folder, write)
+						if clipboard != nil {
+							continue
+						}
+					}
 					write(websocket.TextMessage, []byte("clip:offline"))
 				}
 				continue

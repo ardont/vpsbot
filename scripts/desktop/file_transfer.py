@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlsplit
 LIMIT = 32 * 1024 * 1024
 CHUNK = 48 * 1024
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+PROJECTS = {"DataOps": Path("/workspace/DataOps"), "VPSBot": Path("/workspace/vpsbot")}
 
 
 def filename(name):
@@ -50,13 +51,23 @@ def source(uri):
         raise ValueError("local only")
     path = Path(unquote(url.path, errors="strict"))
     root = Path.home()
-    if not path.is_relative_to(root) and path.is_relative_to("/workspace/vpsbot"):
-        root = Path("/workspace/vpsbot")
+    for label, project in PROJECTS.items():
+        alias = Path.home() / "Desktop" / label
+        if path.is_relative_to(alias) and alias.is_symlink() and alias.readlink() == project:
+            path = project / path.relative_to(alias)
+        if path.is_relative_to(project):
+            root = project
+            break
     parts = path.relative_to(root).parts
     if not parts or any(part.startswith(".") for part in parts):
         raise ValueError("hidden")
     name = filename(parts[-1])
-    fd = os.open(root.resolve(strict=True), DIR)
+    if root == PROJECTS["VPSBot"] and root.is_symlink():
+        release = root.resolve(strict=True)
+        if release.parent != root.parent / ".karita-releases" or not release.name.startswith("vpsbot."):
+            raise ValueError("project")
+        root = release
+    fd = os.open(root, DIR)
     try:
         for part in parts[:-1]:
             child = os.open(part, DIR, dir_fd=fd)

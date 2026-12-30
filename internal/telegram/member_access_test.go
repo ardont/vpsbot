@@ -297,3 +297,22 @@ func TestRepeatedGuestAndOwnerLive(t *testing.T) {
 		}
 	}
 }
+
+func TestDesktopOwnerStartLink(t *testing.T) {
+	b := panelFixture(t)
+	defer b.desktops.revokeAll()
+	start := func(user, chat int64, kind string) {
+		b.handleMessage(&IncomingMessage{Message: tg.Message{
+			From: &tg.User{ID: user}, Chat: &tg.Chat{ID: chat, Type: kind}, Text: "/start rdpme",
+		}})
+	}
+	start(2, 2, "private")
+	start(1, -3, "group")
+	if len(b.desktops.grants) != 0 {
+		t.Fatal("untrusted owner link")
+	}
+	start(1, 1, "private")
+	if g := b.desktops.grants[-1]; g == nil || g.token == "" || g.mode != "control" {
+		t.Fatal("owner link unavailable")
+	}
+}

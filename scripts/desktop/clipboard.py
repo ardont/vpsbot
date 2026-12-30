@@ -3,6 +3,7 @@
 import getpass
 import io
 import json
+import os
 import re
 import runpy
 import subprocess
@@ -20,6 +21,7 @@ clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
 MAX = 256 * 1024
 remote = sys.argv[1:] == ["--remote"]
 last = pending = incoming = None
+chooser = None
 manual = auto_receive = False
 writing = threading.Lock()
 sending = threading.Lock()
@@ -56,11 +58,51 @@ def transfer(uris, png):
                     files["transmit"](send, name, stream, size)
             except (OSError, ValueError):
                 send(dict(f="abort"))
-                problem("Выберите обычный файл до 32 МБ из домашней папки.")
+                problem("Проверьте размер и путь. Выберите обычный файл до 32 МБ в домашней папке или проекте.")
     finally:
         sending.release()
         if remote:
             send(dict(f="done"))
+
+
+def start_transfer(uris, png=None):
+    if len(uris) > 16 or (png and len(png) > files["LIMIT"]):
+        problem("До 16 файлов за раз и до 32 МБ каждый.")
+        return
+    threading.Thread(target=transfer, args=(uris, png), daemon=True).start()
+
+
+def pick_files():
+    global chooser
+    if chooser:
+        chooser.present()
+        return
+    if sending.locked():
+        problem("Дождитесь окончания передачи.")
+        return
+
+    def selected(dialog, response):
+        global chooser
+        uris = dialog.get_uris() if response == Gtk.ResponseType.ACCEPT else []
+        chooser = None
+        dialog.destroy()
+        if uris:
+            start_transfer(uris)
+        elif remote:
+            send(dict(f="cancel"))
+
+    chooser = Gtk.FileChooserDialog(title="Карита · Выберите файлы",
+                                    action=Gtk.FileChooserAction.OPEN)
+    chooser.add_buttons("Отмена", Gtk.ResponseType.CANCEL,
+                        "Скачать" if remote else "Отправить", Gtk.ResponseType.ACCEPT)
+    chooser.set_select_multiple(True)
+    chooser.set_local_only(True)
+    chooser.set_current_folder(str(Path.home() / "Desktop" if remote else downloads))
+    chooser.set_default_response(Gtk.ResponseType.ACCEPT)
+    chooser.set_keep_above(True)
+    chooser.connect("response", selected)
+    chooser.show_all()
+    chooser.present()
 
 
 def selection():
@@ -84,10 +126,7 @@ def transmit():
                     return
                 png = image.save_to_bufferv("png", [], [])[1]
         if uris or png:
-            if len(uris) > 16 or (png and len(png) > files["LIMIT"]):
-                problem("До 16 файлов за раз и до 32 МБ каждый.")
-                return
-            threading.Thread(target=transfer, args=(uris, png), daemon=True).start()
+            start_transfer(uris, png)
             return
     value = clipboard.wait_for_text()
     if not value or len(value.encode()) > MAX:
@@ -104,7 +143,20 @@ def receive(value):
     global last, pending, manual
     if isinstance(value, dict):
         op = value.get("f")
-        if op == "offer" and not remote and sync.get_active() and focused():
+        if op == "pick" and remote and incoming:
+            pick_files()
+        elif op == "open" and remote and incoming:
+            try:
+                if not os.path.samestat(incoming.path.lstat(), os.fstat(incoming.fd)):
+                    raise ValueError("directory changed")
+                subprocess.Popen(["thunar", str(incoming.path)], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, ValueError):
+                problem("Не удалось открыть папку. Проверьте папку «Карита» на рабочем столе.")
+        elif op == "cancel" and not remote:
+            manual = False
+            report("Выбор отменён")
+        elif op == "offer" and not remote and sync.get_active() and focused():
             send(None)
         elif op == "saved" and not remote:
             report("На машине · " + value.get("name", ""))
@@ -238,6 +290,12 @@ if not remote:
         manual = True
         send(None)
 
+    def pick_remote(_):
+        global manual
+        manual = True
+        report("Выберите файлы в окне на удалённом столе")
+        send(dict(f="pick"))
+
     def toggle(button):
         global pending, auto_receive
         pending = None
@@ -261,8 +319,11 @@ if not remote:
     upload = Gtk.CheckButton(label="Отправлять файлы при переходе в RDP")
     upload.connect("toggled", toggle)
     box.add(upload)
-    for title, action in [("На машину", lambda _: transmit()), ("С машины", fetch),
-                          ("Открыть папку · " + profile, lambda _: subprocess.Popen(["xdg-open", str(incoming.path)], stdout=subprocess.DEVNULL))]:
+    for title, action in [("Выбрать на ноутбуке", lambda _: pick_files()),
+                          ("Выбрать на машине", pick_remote),
+                          ("Открыть папку на машине", lambda _: send(dict(f="open"))),
+                          ("Открыть на ноутбуке · " + profile, lambda _: subprocess.Popen(["xdg-open", str(incoming.path)], stdout=subprocess.DEVNULL)),
+                          ("На машину", lambda _: transmit()), ("С машины", fetch)]:
         button = Gtk.Button(label=title)
         button.connect("clicked", action)
         box.add(button)

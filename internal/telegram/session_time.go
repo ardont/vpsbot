@@ -208,12 +208,12 @@ func (b *Bot) guestPanel(id int64, mid int) {
 		names[u.ID] = userLabel(u)
 	}
 	rows, active, pending, reserved := d.sessionRows(id, names)
-	text := fmt.Sprintf("<b>Рабочие столы</b>   ·   свободно %d из 2\n\nПодключено  <b>%d</b>     Могут войти  <b>%d</b>\n\n<b>Для параллельной работы</b> выберите участника и пространство 1 или 2. Папка с файлами закреплена за человеком. Для входа нужен код в Telegram.\n\n<b>Общий экран</b> и прямые ссылки показывают ваш рабочий стол. Управление даёт доступ к файлам машины, включая папки участников.", 2-reserved, active, pending)
+	text := fmt.Sprintf("<b>Рабочие столы</b>   ·   свободно %d из 2\n\nПодключено  <b>%d</b>     Могут войти  <b>%d</b>\n\n<b>Для себя</b> нажмите «Мой экран с файлами» или отправьте /rdp me. По гостевой ссылке передача файлов через буфер выключена.\n\n<b>Для параллельной работы</b> выберите участника и пространство 1 или 2. Папка с файлами закреплена за человеком. Для входа нужен код в Telegram.\n\n<b>Общий экран</b> и прямые ссылки показывают ваш рабочий стол. Управление даёт доступ к файлам машины, включая папки участников.", 2-reserved, active, pending)
 	if active+pending > 0 {
 		text += "\n\nНажмите на запись, чтобы продлить или отозвать доступ. Время по Москве."
 	}
-	rows = append(rows, row(btn("🖥 Мой экран", "k:self"), btn("🎨 ChatGPT", "st_gpt_image")))
-	rows = append(rows, row(btn("👥 Выдать доступ участнику", "k:people")), row(btn("Ссылка · просмотр", "k:linkview"), btn("Ссылка · управление", "k:linkcontrol")), row(btn("Длительность  ·  "+durationLabel(d.defaultTime()), "k:default")), row(btn("Проверить машину", "k:probe"), btn("↻ Обновить", "k:guests")))
+	rows = append(rows, row(btn("🖥 Мой экран с файлами", "k:self"), btn("🎨 ChatGPT", "st_gpt_image")))
+	rows = append(rows, row(btn("👥 Выдать доступ участнику", "k:people")), row(btn("Гостю · просмотр", "k:linkview"), btn("Гостю · управление", "k:linkcontrol")), row(btn("Длительность  ·  "+durationLabel(d.defaultTime()), "k:default")), row(btn("Проверить машину", "k:probe"), btn("↻ Обновить", "k:guests")))
 	if active+pending > 0 {
 		rows = append(rows, row(btn("Закрыть доступ всем", "k:close")))
 	}

@@ -176,7 +176,7 @@ func (b *Bot) transferFolder(id int64, mode string) string {
 	return label + "-" + strconv.FormatInt(account, 10)
 }
 
-// Accept only a stream of file bytes, never a request to read a supplied path.
+// Only the desktop picker may choose a source. Never accept a path over the wire.
 // Profile assignment is written once by the gateway and cannot be changed by JS.
 func uploadLine(raw []byte) []byte {
 	if !strings.HasPrefix(string(raw), "clip:{") || len(raw) > 67000 {
@@ -203,6 +203,11 @@ func uploadLine(raw []byte) []byte {
 			return nil
 		}
 		frame = map[string]any{"f": "chunk", "data": op.Data}
+	case "pick", "open":
+		if string(raw) != `clip:{"f":"`+op.F+`"}` {
+			return nil
+		}
+		frame = map[string]any{"f": op.F}
 	case "end", "abort":
 		frame = map[string]any{"f": op.F}
 	default:

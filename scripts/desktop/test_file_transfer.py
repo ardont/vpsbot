@@ -68,6 +68,23 @@ class TransferTest(unittest.TestCase):
         self.r.accept(dict(f="abort"))
         self.assertFalse(any(self.r.path.iterdir()))
 
+    def test_project_shortcut_only_at_the_known_destination(self):
+        with tempfile.TemporaryDirectory() as external:
+            project = Path(external) / "DataOps"
+            project.mkdir()
+            (project / "отчёт.csv").write_bytes(b"a,b")
+            alias = self.root / "Desktop" / "DataOps"
+            alias.symlink_to(project)
+            with patch.dict("file_transfer.PROJECTS", DataOps=project):
+                for location in (alias, project):
+                    with source((location / "отчёт.csv").as_uri()) as (_, stream, _):
+                        self.assertEqual(stream.read(), b"a,b")
+                alias.unlink()
+                alias.symlink_to(self.root)
+                with self.assertRaises(OSError):
+                    with source((alias / "отчёт.csv").as_uri()):
+                        self.fail("unexpected shortcut")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -684,6 +684,14 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 			}
 			return
 		case "/start", "/menu":
+			if cmd == "/start" && len(args) == 1 && args[0] == "rdpme" {
+				if b.ownerChat(userID, msg.Chat) {
+					b.ownerLink(userID)
+				} else if !isGroup && msg.Chat.ID == userID {
+					b.sendText(userID, "Этот вход доступен владельцу. Для передачи файлов попросите личный стол и откройте /rdp.")
+				}
+				return
+			}
 			if cmd == "/start" && len(args) == 1 && args[0] == "image" {
 				b.askGPTImage(msg.Chat.ID, userID)
 				return
