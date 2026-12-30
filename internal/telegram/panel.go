@@ -80,7 +80,43 @@ func mark(enabled bool) string {
 func userLabel(u *auth.User) string {
 	name := strings.TrimSpace(u.Username)
 	if name != "" {
-		return "@" + name
+		return "@" + strings.TrimPrefix(name, "@")
+	}
+	return strconv.FormatInt(u.ID, 10)
+}
+
+func (b *Bot) resolveUsername(id int64) string {
+	if b.api == nil || id <= 0 {
+		return ""
+	}
+	chat, err := b.api.GetChat(tg.ChatInfoConfig{ChatConfig: tg.ChatConfig{ChatID: id}})
+	if err != nil {
+		return ""
+	}
+	if un := strings.TrimPrefix(strings.TrimSpace(chat.UserName), "@"); un != "" {
+		b.auth.TouchUsername(id, un)
+		return un
+	}
+	return ""
+}
+
+func (b *Bot) resolveUserLabel(u *auth.User) string {
+	if u == nil {
+		return ""
+	}
+	if name := strings.TrimSpace(u.Username); name != "" {
+		return "@" + strings.TrimPrefix(name, "@")
+	}
+	if b.api != nil && u.ID > 0 {
+		if chat, err := b.api.GetChat(tg.ChatInfoConfig{ChatConfig: tg.ChatConfig{ChatID: u.ID}}); err == nil {
+			if un := strings.TrimPrefix(strings.TrimSpace(chat.UserName), "@"); un != "" {
+				b.auth.TouchUsername(u.ID, un)
+				return "@" + un
+			}
+			if full := strings.TrimSpace(chat.FirstName + " " + chat.LastName); full != "" {
+				return full
+			}
+		}
 	}
 	return strconv.FormatInt(u.ID, 10)
 }
@@ -102,7 +138,7 @@ func (b *Bot) people(id int64, mid, page int) {
 		if u.ID == id {
 			label = "Владелец"
 		}
-		rows = append(rows, row(btn(userLabel(u)+"  ·  "+label, fmt.Sprintf("k:user:%d", u.ID))))
+		rows = append(rows, row(btn(b.resolveUserLabel(u)+"  ·  "+label, fmt.Sprintf("k:user:%d", u.ID))))
 	}
 	nav := buttons{}
 	if page > 0 {
@@ -125,7 +161,7 @@ func (b *Bot) person(id int64, mid int, target int64) {
 		return
 	}
 	suffix := ":" + strconv.FormatInt(target, 10)
-	title := fmt.Sprintf("<b>%s</b>  ·  %s\nID  <code>%d</code>", html.EscapeString(userLabel(u)), html.EscapeString(string(u.Role)), target)
+	title := fmt.Sprintf("<b>%s</b>  ·  %s\nID  <code>%d</code>", html.EscapeString(b.resolveUserLabel(u)), html.EscapeString(string(u.Role)), target)
 	rows := []buttons{}
 	if b.auth.Paused(target) {
 		title += "\n\n<b>Доступ на паузе</b>\nПрава и подписки сохранены. После возобновления доступ к экрану выдаётся отдельно."
@@ -363,7 +399,7 @@ func (b *Bot) applyOwner(id int64, mid int, a panelAction) {
 		if a.value == "block" {
 			err = b.auth.RemoveUser(target)
 		} else {
-			err = b.auth.AddUser(target, "", auth.Role(a.value))
+			err = b.auth.AddUser(target, b.resolveUsername(target), auth.Role(a.value))
 		}
 		if err == nil {
 			b.desktops.revoke(target)

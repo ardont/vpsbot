@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -245,6 +246,22 @@ func (s *Store) AddUser(id int64, username string, role Role) error {
 		return err
 	}
 	return nil
+}
+
+// TouchUsername updates a user's Telegram username in memory and on disk when changed.
+func (s *Store) TouchUsername(id int64, username string) {
+	username = strings.TrimPrefix(strings.TrimSpace(username), "@")
+	if id <= 0 || username == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.Users[id]
+	if !ok || u == nil || u.Username == username {
+		return
+	}
+	u.Username = username
+	_ = s.save()
 }
 
 // RemoveUser deletes a user from the whitelist.

@@ -214,3 +214,44 @@ func TestLocalPhotoSandbox(t *testing.T) {
 		t.Fatal("isolated photo job failed", err)
 	}
 }
+
+func TestPanelResolvesAndPersistsUsername(t *testing.T) {
+	var mu sync.Mutex
+	var lastMarkup string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			fmt.Fprint(w, `{"ok":true,"result":{"id":100,"is_bot":true,"first_name":"Karita","username":"karita_test_bot"}}`)
+		case strings.HasSuffix(r.URL.Path, "/getChat"):
+			fmt.Fprint(w, `{"ok":true,"result":{"id":777,"type":"private","first_name":"Example","username":"karita_fixture"}}`)
+		default:
+			if rm := r.FormValue("reply_markup"); rm != "" {
+				mu.Lock()
+				lastMarkup = rm
+				mu.Unlock()
+			}
+			fmt.Fprint(w, `{"ok":true,"result":{"message_id":123}}`)
+		}
+	}))
+	defer srv.Close()
+
+	b := newTestStudioBot(t, srv, 1, 0, 0)
+	b.monitorsFile = filepath.Join(t.TempDir(), "monitors.json")
+	if err := b.auth.AddUser(777, "", auth.RoleUser); err != nil {
+		t.Fatal(err)
+	}
+
+	b.people(1, 0, 0)
+
+	mu.Lock()
+	rm := lastMarkup
+	mu.Unlock()
+	if !strings.Contains(rm, "@karita_fixture") {
+		t.Fatalf("expected people() keyboard to resolve @karita_fixture, got %s", rm)
+	}
+	u := b.auth.GetUser(777)
+	if u == nil || u.Username != "karita_fixture" {
+		t.Fatalf("expected username persisted in auth store, got %+v", u)
+	}
+}

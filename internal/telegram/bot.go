@@ -367,6 +367,10 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		}
 	}
 
+	if userName != "" && b.auth.IsAuthorized(userID) {
+		b.auth.TouchUsername(userID, userName)
+	}
+
 	// 3. Intercept Jobseeker (Strict job-radar-only role, no server access)
 	if b.auth.IsJobseeker(userID) {
 		b.handleJobseekerMessage(msg)
