@@ -183,7 +183,8 @@ func (b *Bot) person(id int64, mid int, target int64) {
 			rows = append(rows, row(btn("Модели  ·  "+b.auth.ImageAccess(target), "k:models"+suffix)))
 		}
 		if b.studioCanUse(target) {
-			rows = append(rows, row(btn("👁 Просмотр", "k:view"+suffix), btn("🖱 Управление", "k:control"+suffix)), row(btn("Закрыть доступ к экрану", "k:revoke"+suffix)))
+			title += "\n\n<b>Рабочий стол</b>\nВыберите режим, затем один или несколько входов и срок."
+			rows = append(rows, row(btn("🖥 Дать просмотр", "k:view"+suffix), btn("Дать управление", "k:control"+suffix)), row(btn("Закрыть доступ к экрану", "k:revoke"+suffix)))
 		}
 		if u.Role == auth.RoleUser {
 			rows = append(rows, row(btn("Роль", "k:role"+suffix), btn("⏸ Пауза", "k:set"+suffix+":access:false")))
@@ -257,6 +258,8 @@ func (b *Bot) panelCallback(cb *tg.CallbackQuery, answer func(string, bool)) boo
 	switch op {
 	case "people":
 		b.people(id, mid, int(target))
+	case "self":
+		b.ownerLink(id)
 	case "guests":
 		b.guestPanel(id, mid)
 	case "close":
@@ -265,9 +268,9 @@ func (b *Bot) panelCallback(cb *tg.CallbackQuery, answer func(string, bool)) boo
 		b.guestPanel(id, mid)
 	case "linkview", "linkcontrol":
 		b.askGuest(id, mid, id, strings.TrimPrefix(op, "link"), b.desktops.defaultTime())
-	case "duration":
+	case "duration", "pass":
 		if len(parts) == 5 && (target == id || b.studioCanUse(target)) {
-			b.askGuest(id, mid, target, parts[3], parseMinutes(parts[4]))
+			b.askAccess(id, mid, target, parts[3], parseMinutes(parts[4]), op == "pass")
 		}
 	case "default":
 		if len(parts) == 3 && !b.desktops.saveDefault(parseMinutes(parts[2])) {
@@ -412,7 +415,7 @@ func (b *Bot) applyOwner(id int64, mid int, a panelAction) {
 		err = b.auth.SetImageAccess(id, target, a.value)
 	case "cloud":
 		err = b.auth.SetFeature(id, target, "cloud", true)
-	case "timed":
+	case "timed", "pass":
 		b.guestAction(id, mid, a)
 		return
 	case "script":

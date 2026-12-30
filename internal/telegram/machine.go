@@ -23,8 +23,10 @@ func (b *Bot) machinePanel(id int64, mid int, probe bool) {
 		defer cancel()
 		start := time.Now()
 		out, err := b.cloudJob(ctx, jobRequest{Kind: "ping"})
-		status = "Нет ответа. Машина занята или недоступна."
-		if err == nil && string(out) == "karita-worker/1" {
+		status = "Нет ответа от облака. Проверьте запуск машины и SSH в исходном чате Codex. После запуска нажмите «Проверить» снова."
+		if err == errCloudHostKey {
+			status = "SSH-ключ машины изменился. Сверьте новый отпечаток в исходном чате Codex. До проверки подключение приостановлено."
+		} else if err == nil && string(out) == "karita-worker/1" {
 			status = fmt.Sprintf("🟢 Машина отвечает   ·   %.1f с", time.Since(start).Seconds())
 		}
 	}

@@ -1,0 +1,132 @@
+#!/usr/bin/python3
+"""Open the cloud desktop through the owner's restricted SSH key."""
+import fcntl
+import os
+import socket
+import subprocess as sp
+import sys
+import time
+from pathlib import Path
+
+os.umask(0o077)
+base = Path(__file__).resolve().parent
+ssh_dir = Path.home() / ".ssh"
+known = ssh_dir / "karita_rdp_hosts"
+title = "Карита · Рабочий стол"
+
+
+def ssh_command():
+    hosts = {line.split()[0] for line in known.read_text().splitlines()
+             if line.strip() and not line.startswith("#")}
+    if len(hosts) != 1:
+        raise ValueError("Expected a single gateway")
+    host = hosts.pop()
+    socket.inet_pton(socket.AF_INET, host)
+    return ["ssh", "-F", "/dev/null", "-i", str(ssh_dir / "karita_rdp"),
+            "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known}",
+            "-o", "ConnectTimeout=12", "-o", "ServerAliveInterval=20",
+            "-o", "ServerAliveCountMax=3", "root@" + host]
+
+
+def stop(child):
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=3)
+        except sp.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+def visible(client):
+    return sp.run(["xdotool", "search", "--onlyvisible", "--pid", str(client.pid),
+                   "--name", "^Karita RDP$"], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
+
+
+def connect(log, progress):
+    hop = ssh_command()
+    data = sp.check_output(hop + ["prepare"], timeout=55, stderr=log)
+    cert, password = data.decode().splitlines()
+    fingerprint = cert.partition("=")[2].replace(":", "")
+    if len(bytes.fromhex(fingerprint)) != 32:
+        raise ValueError("Invalid RDP certificate")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(15)
+        port = listener.getsockname()[1]
+        args = ["xfreerdp3", f"/v:127.0.0.1:{port}", "/u:agent", "/from-stdin:force",
+                f"/cert:fingerprint:sha256:{fingerprint}", "/sec:nla", "/auth-pkg-list:!kerberos",
+                "/timeout:30000", "-clipboard", "/smart-sizing:1280x720", "/t:Karita RDP"]
+        client = sp.Popen(args, stdin=sp.PIPE, stdout=log, stderr=log)
+        children = [client]
+        try:
+            client.stdin.write((password + "\n").encode())
+            client.stdin.close()
+            conn, _ = listener.accept()
+            listener.close()
+            with conn:
+                proxy = sp.Popen(hop + ["rdp"], stdin=conn, stdout=conn, stderr=log)
+                children.append(proxy)
+            until = time.monotonic() + 40
+            while client.poll() is None and not visible(client) and time.monotonic() < until:
+                time.sleep(.35)
+            stop(progress)
+            if client.poll() is not None:
+                return client.returncode or 1
+            bridge = sp.Popen(hop + ["clipboard"], stdin=sp.PIPE, stdout=sp.PIPE, stderr=log)
+            children.append(bridge)
+            helper = base / "karita-clipboard.py"
+            panel = sp.Popen([sys.executable, str(helper)], stdin=bridge.stdout, stdout=bridge.stdin, stderr=log)
+            children.append(panel)
+            bridge.stdout.close()
+            bridge.stdin.close()
+            return client.wait()
+        finally:
+            for child in reversed(children):
+                stop(child)
+
+
+def failure(log):
+    if "HOST IDENTIFICATION HAS CHANGED" in log or "Host key verification failed" in log:
+        return "Изменился SSH-ключ. Сверьте отпечаток с владельцем машины перед обновлением."
+    if "Permission denied" in log:
+        return "Сервер отклонил вход. Проверьте ключ ноутбука."
+    if "connect to host" in log or "No route to host" in log:
+        return "Не удаётся связаться с Каритой. Проверьте Tailscale на ноутбуке."
+    return "Проверьте машину через /machine в Карите. Если она спит, возобновите её в исходном чате Codex и повторите вход."
+
+
+def main():
+    with (base / "karita-rdp.log").open("a+") as log:
+        try:
+            fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if sp.run(["xdotool", "search", "--onlyvisible", "--name", "^Karita RDP$",
+                       "windowactivate"], stderr=sp.DEVNULL).returncode:
+                sp.run(["notify-send", title, "Подключение уже выполняется."])
+            return 0
+        while True:
+            log.seek(0)
+            log.truncate()
+            progress = sp.Popen(["zenity", "--progress", "--pulsate", "--no-cancel",
+                                 "--title=" + title, "--text=Подключаемся через Кариту…\nОбычно это занимает 10–30 секунд."],
+                                stdin=sp.PIPE, stderr=sp.DEVNULL)
+            try:
+                status = connect(log, progress)
+            except (OSError, ValueError, sp.SubprocessError) as exc:
+                print(type(exc).__name__, file=log, flush=True)
+                status = 1
+            finally:
+                stop(progress)
+            if status in (0, 11, 12):
+                return 0
+            log.seek(0)
+            if sp.run(["zenity", "--question", "--title=" + title, "--ok-label=Повторить",
+                       "--cancel-label=Закрыть", "--text=Не удалось подключиться.\n\n" + failure(log.read())]).returncode:
+                return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

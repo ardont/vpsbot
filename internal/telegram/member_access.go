@@ -1,0 +1,117 @@
+package telegram
+
+import (
+	"fmt"
+	"time"
+
+	tg "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+)
+
+func moscowDeadline(t time.Time) string { return t.In(moscow).Format("02.01 в 15:04:05 МСК") }
+
+func (b *Bot) grantMember(owner, target int64, mode string, duration time.Duration, repeat bool) {
+	d := &b.desktops
+	if owner != b.cfg.TelegramAdminID || target == owner || !b.studioCanUse(target) || !d.issue(target, mode, duration, repeat) {
+		b.sendText(owner, "Доступ не выдан. Проверьте пользователя и состояние машины в /machine.")
+		return
+	}
+	d.mu.Lock()
+	g := d.grants[target]
+	if g == nil {
+		d.mu.Unlock()
+		return
+	}
+	until := g.until
+	d.mu.Unlock()
+	summary := fmt.Sprintf("%s · один вход на %s. Войдите до %s.", modeLabel(mode), durationLabel(duration), moscowDeadline(until))
+	if repeat {
+		summary = fmt.Sprintf("%s · повторные входы до %s. До этого времени можно получать новые ссылки в /rdp.", modeLabel(mode), moscowDeadline(until))
+	}
+	notice := tg.NewMessage(target, "Рабочий стол доступен\n\n"+summary+"\n\nЭкран общий. Ссылку нельзя передавать другим.")
+	notice.ReplyMarkup = tg.NewInlineKeyboardMarkup(row(btn("Получить ссылку", "rdp:new")))
+	delivery := "Карита отправила участнику кнопку входа."
+	if _, err := b.api.Send(notice); err != nil {
+		delivery = "Не удалось доставить кнопку. Попросите участника написать Карите /rdp в личном чате."
+	}
+	b.sendText(owner, fmt.Sprintf("Доступ выдан · <code>%d</code>\n%s\n\n%s\nОтозвать — <code>/rdp revoke %d</code>.", target, summary, delivery, target))
+}
+
+// A participant can replace only their own active connection, never the deadline or mode.
+func (b *Bot) memberLink(id int64, replace string) {
+	if !b.studioCanUse(id) || id == b.cfg.TelegramAdminID {
+		return
+	}
+	d := &b.desktops
+	d.mu.Lock()
+	g := d.grants[id]
+	if g == nil || !time.Now().Before(g.until) {
+		d.mu.Unlock()
+		b.sendText(id, fmt.Sprintf("<b>Рабочий стол</b>\n\nСейчас доступа нет. Передайте владельцу свой ID <code>%d</code> и попросите разрешить вход.", id))
+		return
+	}
+	if g.ctx != nil && g.repeat && replace == g.revision && replace != "" {
+		g.cancel()
+		g.ctx, g.cancel = nil, nil
+	}
+	if g.ctx != nil {
+		var rows []buttons
+		text := "Сеанс уже открыт или подключается. Вернитесь в окно браузера."
+		if g.repeat {
+			text += "\n\nЕсли связь оборвалась, закройте прежний сеанс кнопкой ниже. Время доступа сохранится."
+			rows = append(rows, row(btn("Закрыть прежний и получить ссылку", "rdp:switch:"+g.revision)))
+		}
+		d.mu.Unlock()
+		b.card(id, 0, text, append(rows, row(btn("Обновить", "rdp:new")))...)
+		return
+	}
+	link, mode := d.linkLocked(id)
+	until, limit, repeat, duration := g.until, g.tokenUntil, g.repeat, g.duration
+	d.mu.Unlock()
+	if link == "" {
+		b.sendText(id, "Не удалось получить ссылку. Попробуйте /rdp ещё раз.")
+		return
+	}
+	text := fmt.Sprintf("%s · один вход на %s", modeLabel(mode), durationLabel(duration))
+	if repeat {
+		text = fmt.Sprintf("%s · входить можно до %s", modeLabel(mode), moscowDeadline(until))
+	}
+	text += "\n\nОткройте до " + moscowDeadline(limit) + ". Экран общий. Не передавайте ссылку. Новая ссылка заменяет предыдущую."
+	rows := []buttons{row(tg.NewInlineKeyboardButtonURL("Открыть рабочий стол  →", link)), row(btn("Получить новую ссылку", "rdp:new"))}
+	msg := tg.NewMessage(id, text)
+	msg.ReplyMarkup = tg.NewInlineKeyboardMarkup(rows...)
+	msg.DisableWebPagePreview = true
+	if _, err := b.api.Send(msg); err != nil {
+		b.sendText(id, "Не удалось доставить кнопку. Запросите новую ссылку через /rdp.")
+	}
+}
+
+// A negative slot keeps the owner's private login independent of shared links.
+// Actual Telegram accounts and invitation targets must always have positive IDs.
+func (b *Bot) ownerLink(id int64) {
+	if id <= 0 || b.cfg == nil || id != b.cfg.TelegramAdminID || !b.auth.IsAdmin(id) {
+		return
+	}
+	d := &b.desktops
+	slot := -id
+	duration := d.defaultTime()
+	rev := newSecret()
+	d.mu.Lock()
+	if d.origin == "" || rev == "" {
+		d.mu.Unlock()
+		b.sendText(id, "Веб-вход недоступен. Проверьте /machine.")
+		return
+	}
+	if g := d.grants[slot]; g != nil && g.ctx != nil && time.Now().Before(g.until) {
+		d.mu.Unlock()
+		b.sessionCard(id, 0, slot)
+		return
+	}
+	d.grants[slot] = freshGrant("control", rev, duration, invitationTTL, false)
+	url, _ := d.linkLocked(slot)
+	d.mu.Unlock()
+	if url == "" {
+		b.sendText(id, "Не удалось создать ссылку. Попробуйте /rdp me.")
+		return
+	}
+	b.card(id, 0, "<b>Мой вход  ·  "+durationLabel(duration)+"</b>\n\nУправление общим экраном. Войдите в течение 5 минут. Не пересылайте эту кнопку.", row(tg.NewInlineKeyboardButtonURL("Открыть рабочий стол  →", url)), row(btn("Получить новую ссылку", "k:self")))
+}

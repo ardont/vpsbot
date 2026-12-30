@@ -515,6 +515,9 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 	case "📋 Задачи":
 		b.showGroupChecklist(msg.Chat.ID, 0, msg.Chat.ID)
 		return
+	case "🖥 Рабочий стол":
+		b.accessCommand(msg, "/rdp", nil)
+		return
 	case "☁️ Машина", "👥 Права":
 		if !b.ownerChat(userID, msg.Chat) {
 			return
@@ -677,7 +680,7 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 				b.sendPersistentKeyboard(msg.Chat.ID, "<b>Карита</b>  ·  Быстрые действия закреплены под полем ввода.")
 				b.sendMainMenu(msg.Chat.ID, panelTitle)
 			} else {
-				b.sendPersistentKeyboard(msg.Chat.ID, "<b>Карита</b>  ·  Ваш помощник\n\nПришлите вопрос или откройте нужный раздел.\n🔍 /track — билеты, сайты и подписки\n🎨 /studio — фотографии и PDF\n📋 /todo — задачи на сегодня\n⏰ /remind — напоминания\n\nВаши возможности — /models")
+				b.sendPersistentKeyboard(msg.Chat.ID, "<b>Карита</b>  ·  Ваш помощник\n\nПришлите вопрос или откройте нужный раздел.\n🖥 /rdp — рабочий стол и новые ссылки\n🔍 /track — билеты, сайты и подписки\n🎨 /studio — фотографии и PDF\n📋 /todo — задачи на сегодня\n⏰ /remind — напоминания\n\nВаши возможности — /models")
 			}
 		case "/services", "/serv":
 			if !b.checkAdmin(msg.Chat.ID, userID) {
@@ -1871,6 +1874,16 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 		answerCb("Доступ приостановлен", true)
 		return
 	}
+	if data == "rdp:new" || strings.HasPrefix(data, "rdp:switch:") {
+		if userID != chatID || cb.Message.Chat.Type != "private" || !b.studioCanUse(userID) || userID == b.cfg.TelegramAdminID {
+			answerCb("Откройте личный чат и отправьте /rdp", true)
+			return
+		}
+		answerCb("", false)
+		rev := strings.TrimPrefix(data, "rdp:switch:")
+		b.memberLink(userID, rev)
+		return
+	}
 	if b.panelCallback(cb, answerCb) {
 		return
 	}
@@ -2535,6 +2548,7 @@ func (b *Bot) getPersistentKeyboard(chatID int64) tgbotapi.ReplyKeyboardMarkup {
 			return b.getAdminLearningCabinetKeyboard()
 		}
 		keyboard := b.getAdminPersistentKeyboard()
+		keyboard.Keyboard = append(keyboard.Keyboard, tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("🖥 Рабочий стол")))
 		if chatID == b.cfg.TelegramAdminID {
 			keyboard.Keyboard = append(keyboard.Keyboard, tgbotapi.NewKeyboardButtonRow(tgbotapi.NewKeyboardButton("☁️ Машина"), tgbotapi.NewKeyboardButton("👥 Права")))
 		}
@@ -2565,6 +2579,9 @@ func (b *Bot) getJobseekerKeyboard() tgbotapi.ReplyKeyboardMarkup {
 
 func (b *Bot) getDefaultPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
 	keyboard := tgbotapi.NewReplyKeyboard(
+		tgbotapi.NewKeyboardButtonRow(
+			tgbotapi.NewKeyboardButton("🖥 Рабочий стол"),
+		),
 		tgbotapi.NewKeyboardButtonRow(
 			tgbotapi.NewKeyboardButton("🔍 Поиск и Билеты"),
 			tgbotapi.NewKeyboardButton("🎨 Студия (Фото/PDF)"),

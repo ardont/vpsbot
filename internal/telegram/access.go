@@ -69,6 +69,9 @@ func (b *Bot) accessCommand(msg *IncomingMessage, cmd string, args []string) {
 		}
 		b.sendText(id, b.deploy.command(args))
 	case "/rdp":
+		if !b.studioCanUse(id) {
+			return
+		}
 		if owner && len(args) > 0 && (args[0] == "close" || args[0] == "revoke") {
 			b.approval.invalidate()
 		}

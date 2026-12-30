@@ -102,6 +102,9 @@ func (w *workload) summary() string {
 	defer w.mu.Unlock()
 	return fmt.Sprintf("В работе  <b>%d / 2</b>     Готово  <b>%d</b>     Сбоев  <b>%d</b>\n%s", w.running, w.success, w.failed, w.last)
 }
+
+var errCloudHostKey = errors.New("требуется проверка SSH-ключа облачной машины")
+
 func (w *workload) run(ctx context.Context, kind, command string, data []byte, limit int) (result []byte, err error) {
 	w.mu.Lock()
 	if w.running >= 2 {
@@ -127,8 +130,15 @@ func (w *workload) run(ctx context.Context, kind, command string, data []byte, l
 	cmd.Stdin = bytes.NewReader(data)
 	output := &boundedOutput{remaining: limit}
 	cmd.Stdout = struct{ io.Writer }{output}
+	var diagnostic bytes.Buffer
+	if kind == "ping" {
+		cmd.Stderr = &diagnostic
+	}
 	cmd.WaitDelay = 2 * time.Second
 	if err = cmd.Run(); err != nil {
+		if strings.Contains(diagnostic.String(), "Host key verification failed") || strings.Contains(diagnostic.String(), "HOST IDENTIFICATION HAS CHANGED") {
+			return nil, errCloudHostKey
+		}
 		return output.Bytes(), errors.New("облачная задача не выполнена")
 	}
 	return output.Bytes(), nil

@@ -33,10 +33,12 @@ const (
 //go:embed guest.html
 var guestHTML []byte
 
-// A grant gives one Telegram user one redemption. Restarting invalidates all grants.
+// A personal pass survives disconnects until its fixed deadline. Each link still admits one connection.
 type desktopGrant struct {
 	mode, token, revision string
 	duration              time.Duration
+	repeat                bool
+	tokenUntil            time.Time
 	changed               chan struct{}
 	until                 time.Time
 	cancel                context.CancelFunc
@@ -79,6 +81,10 @@ func (d *desktopAccess) invite(id int64, mode string) bool {
 }
 
 func (d *desktopAccess) inviteFor(id int64, mode string, duration time.Duration) bool {
+	return d.issue(id, mode, duration, false)
+}
+
+func (d *desktopAccess) issue(id int64, mode string, duration time.Duration, repeat bool) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if duration < time.Minute || duration > maxSession || d.origin == "" || id <= 0 || (mode != "view" && mode != "control") {
@@ -91,16 +97,32 @@ func (d *desktopAccess) inviteFor(id int64, mode string, duration time.Duration)
 	if old := d.grants[id]; old != nil && old.cancel != nil {
 		old.cancel()
 	}
-	d.grants[id] = &desktopGrant{revision: rev[:16], mode: mode, duration: duration, changed: make(chan struct{}, 1), until: time.Now().Add(invitationTTL)}
+	ttl := invitationTTL
+	if repeat {
+		ttl = duration
+	}
+	d.grants[id] = freshGrant(mode, rev, duration, ttl, repeat)
 	return true
+}
+
+func freshGrant(mode, rev string, duration, ttl time.Duration, repeat bool) *desktopGrant {
+	return &desktopGrant{revision: rev[:16], mode: mode, duration: duration, repeat: repeat, changed: make(chan struct{}, 1), until: time.Now().Add(ttl)}
 }
 
 func (d *desktopAccess) link(id int64) (string, string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	return d.linkLocked(id)
+}
+
+func (d *desktopAccess) linkLocked(id int64) (string, string) {
 	g := d.grants[id]
-	if g == nil || g.cancel != nil || time.Now().After(g.until) {
+	if g == nil || g.ctx != nil || !time.Now().Before(g.until) {
 		return "", ""
+	}
+	g.tokenUntil = time.Now().Add(invitationTTL)
+	if g.until.Before(g.tokenUntil) {
+		g.tokenUntil = g.until
 	}
 	g.token = newSecret()
 	if g.token == "" {
@@ -109,32 +131,43 @@ func (d *desktopAccess) link(id int64) (string, string) {
 	return d.origin + "/#" + g.token, g.mode
 }
 
-func (d *desktopAccess) claim(token string) (int64, string, context.Context) {
+// Reserve the link while SSH starts. Only a valid desktop handshake spends it.
+func (d *desktopAccess) reserve(token string) (int64, string, context.Context) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if len(token) != 48 {
 		return 0, "", nil
 	}
 	for id, g := range d.grants {
-		if g.token == token && g.cancel == nil && time.Now().Before(g.until) {
-			g.token = ""
-			start := time.Now()
-			g.until = start.Add(g.duration)
-			ctx, cancel := context.WithDeadline(context.Background(), start.Add(maxSession))
-			g.cancel = cancel
-			g.ctx = ctx
-			go d.watchGrant(id, g)
-			context.AfterFunc(ctx, func() {
-				d.mu.Lock()
-				defer d.mu.Unlock()
-				if d.grants[id] == g {
-					delete(d.grants, id)
-				}
-			})
-			return id, g.mode, ctx
+		now := time.Now()
+		if g.token != token || g.ctx != nil || !now.Before(g.tokenUntil) || !now.Before(g.until) {
+			continue
 		}
+		g.ctx, g.cancel = context.WithCancel(context.Background())
+		return id, g.mode, g.ctx
 	}
 	return 0, "", nil
+}
+
+func (d *desktopAccess) activate(id int64, ctx context.Context) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	g := d.grants[id]
+	now := time.Now()
+	if g == nil || g.ctx != ctx || ctx.Err() != nil || g.token == "" || !now.Before(g.tokenUntil) || !now.Before(g.until) {
+		return false
+	}
+	rev := newSecret()
+	if rev == "" {
+		return false
+	}
+	g.revision = rev[:16]
+	g.token = ""
+	if !g.repeat {
+		g.until = now.Add(g.duration)
+	}
+	go d.watchGrant(id, g, ctx)
+	return true
 }
 
 func (d *desktopAccess) list() string {
@@ -149,10 +182,16 @@ func (d *desktopAccess) list() string {
 			continue
 		}
 		state := "ожидает входа · " + durationLabel(g.duration)
-		if g.cancel != nil {
+		if g.repeat {
+			state = "повторные входы до " + g.until.In(moscow).Format("02.01 15:04 МСК")
+		} else if g.cancel != nil {
 			state = "до " + g.until.In(moscow).Format("15:04 МСК")
 		}
-		lines = append(lines, fmt.Sprintf("• <code>%d</code> · %s · %s", id, modeLabel(g.mode), state))
+		label := fmt.Sprintf("<code>%d</code>", id)
+		if id < 0 {
+			label = "Мой вход"
+		}
+		lines = append(lines, fmt.Sprintf("• %s · %s · %s", label, modeLabel(g.mode), state))
 	}
 	sort.Strings(lines)
 	if len(lines) == 0 {
@@ -166,6 +205,19 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 	duration := d.defaultTime()
 	if owner && len(args) > 0 {
 		switch args[0] {
+		case "me":
+			b.ownerLink(id)
+			return
+		case "pass":
+			if len(args) == 4 {
+				target, err := strconv.ParseInt(args[2], 10, 64)
+				if err == nil && target > 0 && target != id && b.studioCanUse(target) && (args[1] == "view" || args[1] == "control") && parseMinutes(args[3]) > 0 {
+					b.askAccess(id, 0, target, args[1], parseMinutes(args[3]), true)
+					return
+				}
+			}
+			b.sendText(id, "Для повторных входов укажите режим, ID участника и срок в минутах. Пример <code>/rdp pass view 123456 60</code>.")
+			return
 		case "default":
 			if len(args) != 2 || !d.saveDefault(parseMinutes(args[1])) {
 				b.sendText(id, "Укажите от 1 до 1440 минут. Пример <code>/rdp default 60</code>")
@@ -215,6 +267,7 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 		}
 		msg := tgbotapi.NewMessage(id, fmt.Sprintf("Общий экран · %s. Передайте только одному доверенному человеку. Вход в течение 5 минут, сеанс %s. В режиме control доступны терминал и файлы. Отозвать — /rdp revoke %d\n%s", modeLabel(mode), durationLabel(duration), id, link))
 		msg.DisableWebPagePreview = true
+		msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(row(tgbotapi.NewInlineKeyboardButtonURL("Открыть рабочий стол", link)))
 		if _, err := b.api.Send(msg); err != nil {
 			d.revoke(id)
 		}
@@ -235,32 +288,18 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 			b.sendText(id, "Для своей ссылки используйте /rdp link view или /rdp link control.")
 			return
 		}
-		if !b.studioCanUse(target) || !d.inviteFor(target, args[0], duration) {
-			b.sendText(id, "Не удалось выдать доступ. Проверьте режим, регистрацию пользователя и состояние /rdp.")
-			return
-		}
-		b.sendText(id, fmt.Sprintf("Доступ <b>%s</b> для <code>%d</code> на %s. В течение 5 минут пользователь должен написать мне /rdp в личном чате и войти. Закрыть — <code>/rdp revoke %d</code>.", modeLabel(args[0]), target, durationLabel(duration), target))
+		b.grantMember(id, target, args[0], duration, false)
 		return
-	}
-	if !owner && len(args) == 0 {
-		if link, mode := d.link(id); link != "" {
-			label := "Только просмотр"
-			if mode == "control" {
-				label = "Управление общим рабочим столом"
-			}
-			msg := tgbotapi.NewMessage(id, label+" · "+durationLabel(d.durationFor(id))+". Не пересылайте эту одноразовую ссылку. Повторный /rdp заменяет ссылку до входа.\n"+link)
-			msg.DisableWebPagePreview = true
-			if _, err := b.api.Send(msg); err != nil {
-				log.Print("[Desktop] link delivery failed")
-			}
-			return
-		}
 	}
 	if !owner {
-		b.sendText(id, "Активного приглашения нет. Попросите владельца предоставить доступ по вашему Telegram ID.")
+		if len(args) > 0 {
+			b.sendText(id, "Напишите /rdp без параметров, чтобы получить свою ссылку.")
+			return
+		}
+		b.memberLink(id, "")
 		return
 	}
-	b.sendText(id, "<b>Общий рабочий стол</b>\nГость увидит ваши открытые окна. Управление даёт доступ к файлам и терминалу agent. Выдавайте его только доверенным людям.\n\n<code>/rdp view ID</code> — просмотр\n<code>/rdp control ID</code> — управление\n<code>/rdp link view</code> или <code>/rdp link control</code> — одноразовая ссылка для передачи гостю\n<code>/rdp revoke ID</code> — закрыть доступ\n<code>/rdp link view 60</code> — просмотр на час\n<code>/rdp default 60</code> — время новых подключений\n<code>/rdp extend ID 30</code> — добавить 30 минут\n<code>/rdp list</code> — состояние\n<code>/rdp close</code> — закрыть всем\n\n"+d.list())
+	b.sendText(id, "<b>Общий рабочий стол</b>\nГость увидит ваши открытые окна. Управление даёт доступ к файлам и терминалу agent. Выдавайте его только доверенным людям.\n\n<code>/rdp me</code> — открыть самому\n<code>/rdp pass view ID 60</code> — повторные входы на час\n<code>/rdp view ID</code> — просмотр\n<code>/rdp control ID</code> — управление\n<code>/rdp link view</code> или <code>/rdp link control</code> — одноразовая ссылка для передачи гостю\n<code>/rdp revoke ID</code> — закрыть доступ\n<code>/rdp link view 60</code> — просмотр на час\n<code>/rdp default 60</code> — время новых подключений\n<code>/rdp extend ID 30</code> — добавить 30 минут\n<code>/rdp list</code> — состояние\n<code>/rdp close</code> — закрыть всем\n\n"+d.list())
 }
 
 func (b *Bot) startDesktop(ctx context.Context) {
@@ -344,6 +383,10 @@ func (b *Bot) startDesktop(ctx context.Context) {
 }
 
 func (b *Bot) guestSocket(w http.ResponseWriter, r *http.Request, origin string) {
+	b.serveGuest(w, r, origin, bridge)
+}
+
+func (b *Bot) serveGuest(w http.ResponseWriter, r *http.Request, origin, executable string) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(req *http.Request) bool { return req.Header.Get("Origin") == origin }}
 	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -356,43 +399,80 @@ func (b *Bot) guestSocket(w http.ResponseWriter, r *http.Request, origin string)
 	if err != nil || kind != websocket.TextMessage {
 		return
 	}
-	id, mode, ctx := b.desktops.claim(string(token))
+	reject := func(code int, reason string) {
+		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(time.Second))
+	}
+	id, mode, ctx := b.desktops.reserve(string(token))
 	if ctx == nil {
+		reject(4001, "invalid")
 		return
 	}
-	// Only cancel this grant. A newer invitation may already have replaced it.
 	defer b.desktops.finish(id, ctx)
-	if !b.studioCanUse(id) {
+	account := id
+	if id < 0 && b.cfg != nil && -id == b.cfg.TelegramAdminID {
+		account = -id
+	}
+	if !b.studioCanUse(account) {
+		b.desktops.stopRevision(id, "")
+		reject(4001, "invalid")
 		return
 	}
 	ws.SetReadLimit(1 << 20)
 	ws.SetReadDeadline(time.Time{})
-	stop := context.AfterFunc(ctx, func() { ws.Close() })
-	defer stop()
-	if err := ws.WriteMessage(websocket.TextMessage, []byte(mode)); err != nil {
-		return
+	offline := func() {
+		b.desktops.finish(id, ctx)
+		reject(4002, "unavailable")
+		log.Print("[Desktop] bridge unavailable before RFB handshake")
 	}
-	var writeMu sync.Mutex
-	write := func(kind int, data []byte) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		return ws.WriteMessage(kind, data)
-	}
-	if r.URL.Query().Get("clock") == "1" {
-		go b.desktops.sendClock(id, ctx, write)
-	}
-	cmd := exec.CommandContext(ctx, bridge, fmt.Sprintf("timeout %d python3 /workspace/.karita-rdp/guest.py %s", int(maxSession.Seconds())+10, mode))
+	cmd := exec.CommandContext(ctx, executable, fmt.Sprintf("timeout %d python3 /workspace/.karita-rdp/guest.py %s", int(maxSession.Seconds())+10, mode))
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		offline()
 		return
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		stdin.Close()
+		offline()
 		return
 	}
 	if err = cmd.Start(); err != nil {
+		offline()
 		return
+	}
+	defer func() {
+		b.desktops.finish(id, ctx)
+		cmd.Wait()
+	}()
+	// Keep the one-time link usable when Codex is offline or SSH times out.
+	startup := time.AfterFunc(45*time.Second, func() { stdout.Close() })
+	var banner [12]byte
+	_, err = io.ReadFull(stdout, banner[:])
+	if !startup.Stop() || err != nil || string(banner[:]) != "RFB 003.008\n" {
+		offline()
+		return
+	}
+	if !b.desktops.activate(id, ctx) {
+		reject(4001, "expired")
+		return
+	}
+	stop := context.AfterFunc(ctx, func() {
+		reject(4003, "closed")
+		ws.Close()
+	})
+	defer stop()
+	var writeMu sync.Mutex
+	write := func(kind int, data []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		ws.SetWriteDeadline(time.Now().Add(12 * time.Second))
+		return ws.WriteMessage(kind, data)
+	}
+	if write(websocket.TextMessage, []byte(mode)) != nil || write(websocket.BinaryMessage, banner[:]) != nil {
+		return
+	}
+	if r.URL.Query().Get("clock") == "1" {
+		go b.desktops.sendClock(id, ctx, write)
 	}
 	log.Printf("[Desktop] start user=%d mode=%s", id, mode)
 	go func() {
@@ -420,8 +500,6 @@ func (b *Bot) guestSocket(w http.ResponseWriter, r *http.Request, origin string)
 			break
 		}
 	}
-	b.desktops.finish(id, ctx)
-	cmd.Wait()
 	log.Printf("[Desktop] end user=%d", id)
 }
 
@@ -430,6 +508,9 @@ func (d *desktopAccess) finish(id int64, ctx context.Context) {
 	defer d.mu.Unlock()
 	if g := d.grants[id]; g != nil && g.ctx == ctx && g.cancel != nil {
 		g.cancel()
-		delete(d.grants, id)
+		g.ctx, g.cancel = nil, nil
+		if (!g.repeat && g.token == "") || !time.Now().Before(g.until) {
+			delete(d.grants, id)
+		}
 	}
 }

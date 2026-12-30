@@ -11,7 +11,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const extendError = "Сеанс уже закрыт, изменён или превышен лимит 24 часа от входа. Обновите список гостей."
+const extendError = "Сеанс уже закрыт, изменён или превышен лимит 24 часа. Обновите список гостей."
 
 func parseMinutes(raw string) time.Duration {
 	n, err := strconv.Atoi(raw)
@@ -64,11 +64,11 @@ func (d *desktopAccess) durationFor(id int64) time.Duration {
 }
 
 // Recheck the deadline under lock even if an old timer fired concurrently with
-// a successful extension. The context retains a separate absolute time cap.
-func (d *desktopAccess) watchGrant(id int64, g *desktopGrant) {
+// a successful extension.
+func (d *desktopAccess) watchGrant(id int64, g *desktopGrant, ctx context.Context) {
 	for {
 		d.mu.Lock()
-		if d.grants[id] != g {
+		if d.grants[id] != g || g.ctx != ctx {
 			d.mu.Unlock()
 			return
 		}
@@ -81,7 +81,7 @@ func (d *desktopAccess) watchGrant(id int64, g *desktopGrant) {
 		d.mu.Unlock()
 		timer := time.NewTimer(left)
 		select {
-		case <-g.ctx.Done():
+		case <-ctx.Done():
 			timer.Stop()
 			return
 		case <-g.changed:
@@ -95,11 +95,10 @@ func (d *desktopAccess) extend(id int64, revision string, extra time.Duration) b
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	g := d.grants[id]
-	if g == nil || g.ctx == nil || g.ctx.Err() != nil || !time.Now().Before(g.until) || extra < time.Minute || extra > maxSession || (revision != "" && g.revision != revision) {
+	if g == nil || (!g.repeat && (g.ctx == nil || g.token != "")) || (g.ctx != nil && g.ctx.Err() != nil) || !time.Now().Before(g.until) || extra < time.Minute || extra > maxSession || (revision != "" && g.revision != revision) {
 		return false
 	}
-	limit, ok := g.ctx.Deadline()
-	if !ok || g.until.Add(extra).After(limit) {
+	if g.duration+extra > maxSession {
 		return false
 	}
 	next := newSecret()
@@ -146,7 +145,7 @@ func (d *desktopAccess) sendClock(id int64, ctx context.Context, write func(int,
 	}
 }
 
-func (d *desktopAccess) sessionRows(owner int64) ([]buttons, int, int) {
+func (d *desktopAccess) sessionRows(owner int64, names map[int64]string) ([]buttons, int, int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	active, pending := 0, 0
@@ -155,7 +154,7 @@ func (d *desktopAccess) sessionRows(owner int64) ([]buttons, int, int) {
 		if !time.Now().Before(g.until) {
 			continue
 		}
-		if g.ctx != nil {
+		if g.ctx != nil && g.token == "" {
 			active++
 		} else {
 			pending++
@@ -167,13 +166,25 @@ func (d *desktopAccess) sessionRows(owner int64) ([]buttons, int, int) {
 	for _, id := range ids {
 		g := d.grants[id]
 		who := strconv.FormatInt(id, 10)
-		label := who
-		if id == owner {
+		label := names[id]
+		if label == "" {
+			label = who
+		}
+		if id == -owner {
+			label = "Мой вход"
+		} else if id == owner {
 			label = "Прямая ссылка"
 		}
 		state := "ожидает входа"
+		if g.repeat {
+			state = "повторно до " + g.until.In(moscow).Format("15:04")
+		}
 		if g.ctx != nil {
-			state = "до " + g.until.In(moscow).Format("15:04")
+			if g.token != "" {
+				state = "подключается"
+			} else {
+				state = "онлайн до " + g.until.In(moscow).Format("15:04")
+			}
 		}
 		rows = append(rows, row(btn(label+"  ·  "+state+"  ›", "k:session:"+who)))
 	}
@@ -182,12 +193,20 @@ func (d *desktopAccess) sessionRows(owner int64) ([]buttons, int, int) {
 
 func (b *Bot) guestPanel(id int64, mid int) {
 	d := &b.desktops
-	rows, active, pending := d.sessionRows(id)
-	text := fmt.Sprintf("<b>Гостевой доступ</b>   ·   общий экран\n\nПодключено  <b>%d</b>     Ожидают входа  <b>%d</b>\n\nНажмите на сеанс, чтобы продлить его или отключить гостя. Время указано по Москве.", active, pending)
-	if active+pending == 0 {
-		text = "<b>Гостевой доступ</b>   ·   общий экран\n\nСейчас гостей нет. Пригласите человека из команды или создайте ссылку. Первый открывший её сможет войти в течение 5 минут."
+	names := make(map[int64]string)
+	for _, u := range b.auth.ListUsers() {
+		names[u.ID] = userLabel(u)
 	}
-	rows = append(rows, row(btn("＋ Из команды", "k:people")), row(btn("Ссылка · смотреть", "k:linkview"), btn("Управлять", "k:linkcontrol")), row(btn("Время по умолчанию  ·  "+durationLabel(d.defaultTime()), "k:default")), row(btn("↻ Обновить", "k:guests"), btn("Закрыть всем", "k:close")), row(btn("‹ Машина", "k:machine"), btn("В меню", "menu_main")))
+	rows, active, pending := d.sessionRows(id, names)
+	text := fmt.Sprintf("<b>Рабочий стол</b>   ·   общий экран\n\nПодключено  <b>%d</b>     Могут войти  <b>%d</b>\n\n<b>Участнику</b> — выберите человека, режим и срок. Можно разрешить повторные входы.\n<b>По ссылке</b> — один вход без регистрации. Не передавайте ссылку посторонним.", active, pending)
+	if active+pending > 0 {
+		text += "\n\nНажмите на запись, чтобы продлить или отозвать доступ. Время по Москве."
+	}
+	rows = append(rows, row(btn("🖥 Открыть самому", "k:self")), row(btn("👥 Выдать доступ участнику", "k:people")), row(btn("Ссылка · просмотр", "k:linkview"), btn("Ссылка · управление", "k:linkcontrol")), row(btn("Длительность  ·  "+durationLabel(d.defaultTime()), "k:default")), row(btn("Проверить машину", "k:probe"), btn("↻ Обновить", "k:guests")))
+	if active+pending > 0 {
+		rows = append(rows, row(btn("Закрыть доступ всем", "k:close")))
+	}
+	rows = append(rows, row(btn("‹ Машина", "k:machine"), btn("В меню", "menu_main")))
 	b.card(id, mid, text, rows...)
 }
 
@@ -200,17 +219,23 @@ func (b *Bot) sessionCard(id int64, mid int, target int64) {
 		b.guestPanel(id, mid)
 		return
 	}
-	active, mode, rev, until, duration := g.ctx != nil, g.mode, g.revision, g.until, g.duration
+	repeat := g.repeat
+	active, mode, rev, until, duration := g.ctx != nil && g.token == "", g.mode, g.revision, g.until, g.duration
 	d.mu.Unlock()
 	who := fmt.Sprintf("Пользователь  <code>%d</code>", target)
-	if id == target {
+	if -id == target {
+		who = "Мой вход"
+	} else if id == target {
 		who = "Прямая ссылка владельца"
 	}
 	title := fmt.Sprintf("<b>%s</b>   ·   %s\n%s\n\n", modeLabel(mode), durationLabel(duration), who)
 	var rows []buttons
 	suffix := fmt.Sprintf(":%d:%s", target, rev)
-	if active {
-		title += fmt.Sprintf("Осталось  <b>%d мин</b>\nОтключение  <b>%s МСК</b>\n\nДобавьте время без переподключения.", int(time.Until(until)/time.Minute)+1, until.In(moscow).Format("02.01 в 15:04"))
+	if repeat {
+		title += "Повторные входы разрешены.\n"
+	}
+	if active || repeat {
+		title += fmt.Sprintf("Осталось  <b>%d мин</b>\nОтключение  <b>%s МСК</b>\n\nВыберите, сколько времени добавить.", int(time.Until(until)/time.Minute)+1, until.In(moscow).Format("02.01 в 15:04"))
 		for _, pair := range [][]int{{15, 30}, {60, 120}, {240, 480}} {
 			var r buttons
 			for _, n := range pair {
@@ -226,7 +251,7 @@ func (b *Bot) sessionCard(id int64, mid int, target int64) {
 	} else {
 		title += "Ожидает входа до " + until.In(moscow).Format("15:04:05") + " МСК. Продление появится после подключения."
 	}
-	rows = append(rows, row(btn("Отключить", "k:stop"+suffix), btn("↻ Обновить", fmt.Sprintf("k:session:%d", target))), row(btn("‹ Все гости", "k:guests")))
+	rows = append(rows, row(btn("Отозвать доступ", "k:stop"+suffix), btn("↻ Обновить", fmt.Sprintf("k:session:%d", target))), row(btn("‹ Все гости", "k:guests")))
 	b.card(id, mid, title, rows...)
 }
 
@@ -244,20 +269,33 @@ func durationRows(current time.Duration, prefix string) []buttons {
 }
 
 func (b *Bot) askGuest(id int64, mid int, target int64, mode string, duration time.Duration) {
-	if duration < time.Minute || duration > maxSession || target <= 0 || (mode != "view" && mode != "control") {
+	b.askAccess(id, mid, target, mode, duration, false)
+}
+
+func (b *Bot) askAccess(id int64, mid int, target int64, mode string, duration time.Duration, repeat bool) {
+	if duration < time.Minute || duration > maxSession || target <= 0 || (mode != "view" && mode != "control") || (repeat && target == id) {
 		return
 	}
-	who := fmt.Sprintf("Пользователь  <code>%d</code>", target)
+	who := fmt.Sprintf("Участник  <code>%d</code>", target)
 	if target == id {
 		who = "Прямая ссылка · её может открыть первый получатель."
 	}
-	value := mode + ":" + strconv.Itoa(int(duration/time.Minute))
-	token := b.approval.issue(panelAction{"timed", value, target})
+	kind, option, how := "timed", "duration", "Один вход в течение 5 минут. Таймер сеанса пойдёт с подключения."
+	if repeat {
+		kind, option, how = "pass", "pass", "Участник сможет сам получать ссылки через /rdp. Отсчёт начнётся сразу после подтверждения. В конце срока сеанс закроется."
+	}
+	minutes := int(duration / time.Minute)
+	token := b.approval.issue(panelAction{kind, fmt.Sprintf("%s:%d", mode, minutes), target})
 	if token == "" {
 		return
 	}
-	text := fmt.Sprintf("<b>%s  ·  %s</b>\n%s\n\n%s\n\nВыберите длительность. Подтверждение заменит прежний доступ этого гостя.", modeLabel(mode), durationLabel(duration), who, screenWarning(mode))
-	rows := durationRows(duration, fmt.Sprintf("k:duration:%d:%s:", target, mode))
+	text := fmt.Sprintf("<b>%s  ·  %s</b>\n%s\n\n%s\n\n%s\n\nНовый доступ заменит предыдущий для этого получателя.", modeLabel(mode), durationLabel(duration), who, screenWarning(mode), how)
+	var rows []buttons
+	if target != id {
+		suffix := fmt.Sprintf(":%d:%s:%d", target, mode, minutes)
+		rows = append(rows, row(btn(mark(!repeat)+"Один вход", "k:duration"+suffix), btn(mark(repeat)+"Входить повторно", "k:pass"+suffix)))
+	}
+	rows = append(rows, durationRows(duration, fmt.Sprintf("k:%s:%d:%s:", option, target, mode))...)
 	rows = append(rows, row(btn("Выдать на "+durationLabel(duration), "k:yes:"+token), btn("Отмена", "k:no:"+token)))
 	b.card(id, mid, text, rows...)
 }
@@ -267,10 +305,13 @@ func (b *Bot) guestAction(id int64, mid int, a panelAction) {
 	if !ok || parseMinutes(duration) == 0 {
 		return
 	}
-	args := []string{mode, strconv.FormatInt(a.target, 10), duration}
 	if a.target == id {
-		args = []string{"link", mode, duration}
+		if a.kind != "timed" {
+			return
+		}
+		b.desktopCommand(id, true, []string{"link", mode, duration})
+	} else {
+		b.grantMember(id, a.target, mode, parseMinutes(duration), a.kind == "pass")
 	}
-	b.desktopCommand(id, true, args)
 	b.guestPanel(id, mid)
 }

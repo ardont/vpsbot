@@ -6,7 +6,7 @@
 <style>
 *{box-sizing:border-box}
 :root{color-scheme:dark;font:16px/1.55 system-ui,sans-serif;--mint:#83efd0}
-body{margin:0;color:#f5fbff;background:radial-gradient(ellipse at 50% 30%,#152e40,transparent 65%),#09121e;display:flex;flex-direction:column;height:100dvh}
+body{margin:0;color:#f5fbff;background:radial-gradient(ellipse at 50% 30%,#152e40,transparent 65%),#09121e;display:flex;flex-direction:column;height:100vh;height:100dvh}
 header{display:flex;gap:14px;align-items:center;padding:14px 4vw;border-bottom:1px solid #ffffff15;background:#09121ed4}
 header strong{font-size:19px;letter-spacing:-.03em}
 header svg{width:30px}
@@ -48,10 +48,10 @@ button:focus-visible{outline:3px solid white;outline-offset:4px}
 </g>
 <path d="m210 88 53 24-22 6-10 21z" fill="#83efd0" stroke="#102c3c" stroke-width="4" stroke-linejoin="round"/>
 </svg>
-<h1>Общий рабочий стол</h1>
+<h1 id="title">Общий рабочий стол</h1>
 <p id="info" aria-live="polite">Попросите владельца пригласить вас. Затем отправьте <code>/rdp</code> Карите в личном чате и откройте полученную ссылку.</p>
 <button hidden id="join">Подключиться →</button>
-<div class="note">Одноразовая ссылка <span>•</span> 5 минут на вход</div>
+<div class="note" id="note">Общий экран <span>•</span> Время указано в Карите</div>
 </main>
 <div hidden id="desk"></div>
 <script type="module">
@@ -61,16 +61,25 @@ history.replaceState(null,'','/')
 const main=document.querySelector('main')
 const header=document.querySelector('header')
 if(/^[a-f0-9]{48}$/.test(token)){
- el('info').textContent='Этот экран видят и другие участники. Не вводите личные данные. После выхода понадобится новая ссылка.'
+ el('info').textContent='Экран видят и другие участники. Не вводите личные данные. После выхода получите новую ссылку через Кариту.'
  el('join').hidden=false
 }
-el('join').onclick=async()=>{
- el('join').hidden=true
- el('info').textContent='Подключаемся к машине…'
- let interval,sock,finished=false
- const end=()=>{
+const join=el('join')
+const show=(title,info,note)=>{
+ el('title').textContent=title
+ el('info').textContent=info
+ el('note').textContent=note
+}
+join.onclick=async()=>{
+ join.hidden=true
+ el('state').textContent='Подключение'
+ show('Открываем рабочий стол','Проверяем ссылку и ждём ответа машины. Оставьте страницу открытой.','Обычно это занимает несколько секунд')
+ let interval,sock,finished=false,until=0,connected=false
+ const timer=setTimeout(()=>end(1006),55000)
+ const end=code=>{
   if(finished)return
   finished=true
+  clearTimeout(timer)
   clearInterval(interval)
   if(sock)sock.close()
   main.hidden=false
@@ -78,15 +87,30 @@ el('join').onclick=async()=>{
   el('clock').hidden=el('desk').hidden=el('exit').hidden=true
   el('desk').replaceChildren()
   el('state').textContent='Нет подключения'
-  el('info').textContent='Сеанс завершён или ссылка недействительна. Для нового входа попросите владельца пригласить вас ещё раз.'
+  const next='Напишите /rdp Карите. Если срок доступа ещё действует, вы сможете войти снова.'
+  if(code===4001){
+   token=''
+   show('Нужна новая ссылка','Эта ссылка уже использована, заменена или просрочена. Получите новую через /rdp в личном чате с Каритой.','Используйте последнюю ссылку')
+  }else if(code===4003 || code===1000 || (until&&until<=Date.now())){
+   token=''
+   show('Сеанс завершён',next,'Подключение закрыто')
+  }else if(token){
+   join.textContent='Попробовать ещё раз'
+   join.hidden=false
+   if(code===4002)show('Машина не отвечает','Ссылка не потрачена. Повторите попытку до указанного в Карите времени. Если ошибка повторится, попросите владельца проверить запуск машины.','Облачный рабочий стол недоступен')
+   else if(code===4005)show('Не загрузился просмотрщик','Проверьте интернет или откройте ссылку из Кариты в другом браузере.','Ссылка ещё не использована')
+   else show('Нет соединения','Проверьте интернет и повторите попытку. Если время входа истекло, запросите новую ссылку у Кариты.','В личном чате • /rdp')
+  }else{
+   show(connected?'Связь прервалась':'Не удалось открыть экран',next,'Вход по одной ссылке возможен один раз')
+  }
  }
  try{
   const {default:RFB}=await import('/core/rfb.js')
+  if(finished)return
   sock=new WebSocket('wss://'+location.host+'/session?clock=1')
   sock.binaryType='arraybuffer'
-  sock.onopen=()=>{sock.send(token);token=''}
-  sock.onclose=end
-  let until=0
+  sock.onopen=()=>sock.send(token)
+  sock.addEventListener('close',event=>end(event.code),true)
   // Keep the gateway's timer frames out of noVNC's binary decoder.
   sock.addEventListener('message',event=>{
    if(typeof event.data!=='string'||!/^clock:[0-9]+$/.test(event.data))return
@@ -97,6 +121,7 @@ el('join').onclick=async()=>{
   },true)
   sock.onmessage=({data})=>{
    if(!['view','control'].includes(data)){end();return}
+   token=''
    sock.onmessage=null
    try{
     main.hidden=true
@@ -117,11 +142,12 @@ el('join').onclick=async()=>{
     }
     tick()
     interval=setInterval(tick,1000)
-    rfb.addEventListener('disconnect',end)
-    el('exit').onclick=()=>{rfb.disconnect();end()}
+    rfb.addEventListener('connect',()=>{connected=true;clearTimeout(timer)})
+    rfb.addEventListener('disconnect',()=>end(1006))
+    el('exit').onclick=()=>{end(1000);rfb.disconnect()}
    }catch{end()}
   }
- }catch{end()}
+ }catch{end(4005)}
 }
 </script>
 </html>

@@ -22,6 +22,14 @@ func testDesktop() *desktopAccess {
 	return &desktopAccess{origin: "https://guest.example", grants: map[int64]*desktopGrant{}}
 }
 
+func (d *desktopAccess) claim(token string) (int64, string, context.Context) {
+	id, mode, ctx := d.reserve(token)
+	if ctx == nil || !d.activate(id, ctx) {
+		return 0, "", nil
+	}
+	return id, mode, ctx
+}
+
 func TestGuestOneTimeAndRevoke(t *testing.T) {
 	d := testDesktop()
 	if d.invite(2, "shell") || !d.invite(2, "view") {
@@ -204,7 +212,7 @@ func TestGuestGatewayLive(t *testing.T) {
 		second.Close()
 		b.desktops.revoke(1)
 		ws.SetReadDeadline(time.Now().Add(4 * time.Second))
-		if _, _, err := ws.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseAbnormalClosure, websocket.CloseNormalClosure) {
+		if _, _, err := ws.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseAbnormalClosure, websocket.CloseNormalClosure, 4003) {
 			t.Fatalf("expected prompt revocation: %v", err)
 		}
 		ws.Close()
