@@ -50,6 +50,9 @@ def shortcuts(base):
         ("Karita-Files", "Мои файлы", "folder", f"{env} thunar {root}/Карита"),
     ]
     (root / "Карита").mkdir(mode=0o700, exist_ok=True)
+    if base == BASE and (base / "internet.py").is_file():
+        icons.append(("Karita-Internet", "Интернет · Проверить доступ", "web-browser",
+                      f"{env} /usr/bin/python3 -I {base}/internet.py"))
     if gui.is_file():
         icons.append(("Karita-ChatGPT", "ChatGPT · Codex", base / "app/usr/share/pixmaps/chatgpt.png",
                       f"{env} {gui} --lang=ru"))

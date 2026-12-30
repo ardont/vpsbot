@@ -28,9 +28,25 @@ button:focus-visible{outline:3px solid white;outline-offset:4px}
 #desk{flex:1;min-height:0;background:#03070c}
 #verify{display:block;color:var(--mint);font-size:clamp(34px,8vw,48px);font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:.18em;margin:12px auto}
 #telegram{display:inline-block;margin:1rem 0;color:var(--mint)}
-#clip,#images,#quality{background:#20364a;color:#def5ff;border:1px solid #ffffff24;padding:8px 12px;font:600 14px system-ui;border-radius:10px;text-decoration:none}
-#transfer{color:#f5fbff;background:#122536;border:1px solid #395568;border-radius:18px;padding:20px;width:min(94vw,510px);max-height:92dvh;overflow:auto}
-#transfer::backdrop{background:#030912aa}
+#clip,#images,#quality,#internet{background:#20364a;color:#def5ff;border:1px solid #ffffff24;padding:8px 12px;font:600 14px system-ui;border-radius:10px;text-decoration:none}
+dialog{color:#f5fbff;background:#122536;border:1px solid #395568;border-radius:18px;padding:20px;width:min(94vw,510px);max-height:92dvh;overflow:auto}
+dialog::backdrop{background:#030912aa}
+#web{width:min(94vw,560px)}
+#web h2{margin:0 0 6px;font-size:21px}
+#web p{margin:6px 0 12px;max-width:none;font-size:14px}
+#web input{display:block;width:100%;padding:12px;color:white;background:#081624;border:1px solid #577287;border-radius:10px;font:16px system-ui}
+#web input:focus{outline:2px solid var(--mint);outline-offset:1px}
+#web button,#webGo{padding:10px 14px;font:600 14px system-ui;border-radius:10px}
+#web a{color:var(--mint);overflow-wrap:anywhere}
+#web #webGo,#webClose{color:#eff8ff;background:#284156;text-decoration:none}
+#web #askWeb[hidden]+#webGo{color:#092820;background:var(--mint)}
+#web #webGo:not([href]){color:#ffcca7}
+#webClose{float:right;margin-left:10px}
+#web nav{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0;font-size:14px;align-items:center}
+#web small{color:#aac6d7;display:block;font-size:13px}
+#webAnswer:not(:empty){border-top:1px solid #ffffff2e;padding-top:12px;margin:14px 0 4px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px;user-select:text}
+#web button:disabled{opacity:.6;cursor:progress}
+#webHint{padding-top:10px}
 #transfer textarea{border:1px solid #577287;border-radius:10px;background:#081624;color:white;width:100%;margin:12px auto;padding:10px;font:16px system-ui}
 #transfer button{font-size:14px;padding:10px;margin-bottom:6px}
 #transfer .secondary{background:#284156;color:#eff8ff}
@@ -59,6 +75,7 @@ header.live{padding:7px 12px;gap:8px;flex-wrap:wrap}
 <strong>Карита</strong><span id="state" role="status">Гостевой вход</span>
 <span hidden id="clock"></span>
 <a id="images" hidden target="_blank" rel="noopener noreferrer">Студия</a>
+<button id="internet" hidden>Интернет</button>
 <button id="quality" hidden>Быстро</button>
 <button id="clip" hidden>Буфер</button><button hidden id="exit">Выйти</button></header>
 <main>
@@ -84,6 +101,25 @@ header.live{padding:7px 12px;gap:8px;flex-wrap:wrap}
 </main>
 <div hidden id="desk"></div>
 <div role="status" id="toast" hidden></div>
+<dialog id="web" aria-labelledby="webTitle">
+<button id="webClose">К столу</button>
+<h2 id="webTitle">Интернет</h2>
+<p>Сайты откроются в новой вкладке на вашем устройстве. Стол останется подключён.</p>
+<input id="webInput" type="text" inputmode="search" maxlength="2048" placeholder="Что найти или какой сайт открыть?" aria-label="Запрос или адрес сайта" autocomplete="off" spellcheck="false">
+<nav aria-label="Способ поиска">
+<button id="askWeb" hidden>Спросить Кариту</button>
+<a id="webGo" target="_blank" rel="noopener noreferrer" href="https://www.google.com/">Открыть Google ↗</a>
+</nav>
+<small id="webPrivacy" hidden>Карита покажет ответ здесь. Запрос до 500 символов отправляется в Groq только по кнопке. Не вводите секреты.</small>
+<div role="status" id="webAnswer"></div>
+<button id="webCopy" hidden>Копировать ответ</button>
+<nav aria-label="Быстрые ссылки">
+<a href="https://www.bing.com/" target="_blank" rel="noopener noreferrer">Bing ↗</a>
+<a href="https://github.com/" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+<a href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer">ChatGPT ↗</a>
+</nav>
+<small id="webHint"></small>
+</dialog>
 <dialog id="transfer" aria-labelledby="cliptitle">
 <button id="back" class="secondary">К столу ↗</button><strong id="cliptitle">Буфер обмена</strong>
 <section id="filePane" hidden>
@@ -115,7 +151,7 @@ if(/^[a-f0-9]{48}$/.test(token)){
  if(personal){
   el('title').textContent='Личный рабочий стол'
   el('info').textContent='У вас отдельные окна и мышь. Сохраняйте документы в домашней папке. Окна закроются в конце срока доступа.'
-  el('note').textContent='Без интернета · Повторный вход через /rdp'
+  el('note').textContent='Стол без сети · Поиск в панели «Интернет»'
  }
  el('join').hidden=false
 }
@@ -127,6 +163,74 @@ const toast=t=>{
  el('toast').hidden=false
  clearTimeout(notice)
  notice=setTimeout(()=>el('toast').hidden=true,3400)
+}
+function attachInternet(sock,signal){
+ const panel=el('web'), input=el('webInput'), link=el('webGo'), ask=el('askWeb'), result=el('webAnswer'), copy=el('webCopy')
+ const destination=()=>{
+  const q=input.value.trim()
+  let address
+  if(/^[a-z][\w+.-]*:/i.test(q)||q.startsWith('//')||(!/\s/.test(q)&&q.split('/')[0].includes('.'))){
+   try{
+    const url=new URL(/^[a-z][\w+.-]*:/i.test(q)?q:'https://'+q)
+    if(url.protocol==='https:' && url.hostname.includes('.') && !url.username && !url.password && !/[\\\s]/.test(q))address=url
+   }catch{}
+   if(!address){
+    link.removeAttribute('href')
+    link.textContent='Укажите адрес https:// без пароля'
+    return
+   }
+  }
+  link.href=address?address.href:q?'https://www.google.com/search?q='+encodeURIComponent(q):'https://www.google.com/'
+  link.textContent=address?'Открыть '+address.hostname+' ↗':q?'Найти в Google ↗':'Открыть Google ↗'
+ }
+ input.oninput=destination
+ input.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing&&link.hasAttribute('href'))link.click()}
+ el('internet').onclick=()=>{panel.showModal();input.focus()}
+ el('webClose').onclick=()=>panel.close()
+ copy.onclick=async()=>{
+  try{
+   await navigator.clipboard.writeText(result.textContent)
+   copy.textContent='Скопировано'
+  }catch{
+   const range=document.createRange()
+   range.selectNodeContents(result)
+   window.getSelection().removeAllRanges()
+   window.getSelection().addRange(range)
+   copy.textContent='Нажмите Ctrl+C'
+  }
+ }
+ ask.onclick=()=>{
+  const q=input.value.trim()
+  if(ask.hidden||ask.disabled||sock.readyState!==1)return
+  copy.hidden=true
+  if(!q||q.length>500){result.textContent='Введите запрос до 500 символов.';input.focus();return}
+  ask.disabled=true
+  result.textContent='Карита ищет ответ…'
+  sock.send('web:'+q)
+ }
+ sock.addEventListener('message',e=>{
+  if(typeof e.data!=='string'||!e.data.startsWith('web:'))return
+  e.stopImmediatePropagation()
+  const msg=e.data.slice(4)
+  ask.disabled=false
+  ask.hidden=el('webPrivacy').hidden=msg==='denied'
+  if(msg==='ready')return
+  if(msg==='denied'){result.textContent='Поиск через Кариту выключен владельцем.';return}
+  if(msg.startsWith('error:')){result.textContent=msg.slice(6);return}
+  if(!msg.startsWith('answer:'))return
+  result.textContent='Ответ ИИ · проверьте источники\n\n'+msg.slice(7)
+  copy.textContent='Копировать ответ'
+  copy.hidden=false
+  if(!panel.open)toast('Ответ готов · откройте «Интернет»')
+ },{capture:true,signal})
+ signal.addEventListener('abort',()=>{
+  panel.close()
+  input.value=result.textContent=''
+  destination()
+  el('internet').hidden=ask.hidden=el('webPrivacy').hidden=copy.hidden=true
+  ask.disabled=false
+  el('internet').onclick=ask.onclick=panel.onclose=null
+ })
 }
 function attachFiles(sock,signal,send,read,justCopied){
  const pane=el('filePane'), status=el('fileStatus'), picker=el('pickFiles'), list=el('downloads')
@@ -213,13 +317,13 @@ function attachFiles(sock,signal,send,read,justCopied){
  picker.onchange=()=>{upload(Array.from(picker.files));picker.value=''}
  el('getFiles').onclick=()=>{status.textContent='';read()}
  window.addEventListener('paste',e=>{
-  if(!folder||!e.clipboardData?.files.length)return
+  if(el('web').open||!folder||!e.clipboardData?.files.length)return
   e.preventDefault();e.stopImmediatePropagation()
   upload(Array.from(e.clipboardData.files))
  },{capture:true,signal})
  window.addEventListener('dragover',e=>{if(folder&&e.dataTransfer.types.includes('Files'))e.preventDefault()},{signal})
  window.addEventListener('drop',e=>{
-  if(!folder||!e.dataTransfer.files.length)return
+  if(el('web').open||!folder||!e.dataTransfer.files.length)return
   e.preventDefault()
   upload(Array.from(e.dataTransfer.files))
  },{signal})
@@ -402,7 +506,8 @@ join.onclick=async()=>{
  try{
   const {default:RFB}=await import('/core/rfb.js')
   if(finished)return
-  sock=new WebSocket('wss://'+location.host+'/session?clock=1')
+  sock=new WebSocket('wss://'+location.host+'/session?clock=1&web=1')
+  attachInternet(sock,active.signal)
   sock.binaryType='arraybuffer'
   sock.onopen=()=>sock.send(token)
   sock.addEventListener('close',event=>end(event.code),true)
@@ -464,6 +569,9 @@ join.onclick=async()=>{
      el('images').textContent=kind==='owner'?'ChatGPT':'Студия'
     }
     rfb.viewOnly=data==='view'
+    el('internet').hidden=false
+    el('web').onclose=()=>rfb.focus()
+    el('webHint').textContent=(data.startsWith('desk')?'Личный стол изолирован от сети. ':'Сайты в облачном Chromium зависят от настроек среды. ')+(rfb.viewOnly?'':'Чтобы перенести текст, скопируйте его и нажмите Ctrl+V на столе.')
     el('state').dataset.mode=el('state').textContent=rfb.viewOnly?'Только просмотр':data==='control'?'Общий · управление':'Личный стол '+data.slice(-1)
 
     const tick=()=>{

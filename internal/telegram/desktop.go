@@ -508,10 +508,15 @@ func (b *Bot) serveGuest(w http.ResponseWriter, r *http.Request, origin, executa
 	if r.URL.Query().Get("clock") == "1" {
 		go b.desktops.sendClock(id, ctx, write)
 	}
+	web := r.URL.Query().Get("web") == "1" && b.desktopSearchAllowed(id, mode)
+	if web && write(websocket.TextMessage, []byte("web:ready")) != nil {
+		return
+	}
 	log.Printf("[Desktop] start user=%d mode=%s", id, mode)
 	go func() {
 		defer stdin.Close()
 		folder := b.transferFolder(id, mode)
+		var search desktopSearch
 		var clipboard io.WriteCloser
 		defer func() {
 			if clipboard != nil {
@@ -522,6 +527,10 @@ func (b *Bot) serveGuest(w http.ResponseWriter, r *http.Request, origin, executa
 			kind, r, err := ws.NextReader()
 			if err == nil && kind == websocket.TextMessage {
 				input, readErr := io.ReadAll(r)
+				if web && readErr == nil && len(input) <= 2052 && strings.HasPrefix(string(input), "web:") {
+					search.start(ctx, b, id, mode, string(input[4:]), write)
+					continue
+				}
 				line := clipLine(input)
 				if line == nil && folder != "" {
 					line = uploadLine(input)
