@@ -75,6 +75,16 @@ karita-cloud 'set -eu; cd /workspace/.karita-rdp; umask 077; cat >desk.py.next; 
 
 Тест `KARITA_LIVE_DESKS_TEST=1 go test -race -count=1 -run '^TestPrivateDesksLive$' ./internal/telegram` открывает два тестовых профиля, повторно подключает один из них и проверяет, что после его отзыва второй отвечает. Запускайте его на настроенной машине при отсутствии активных гостей.
 
+## Передача файлов и локализация
+
+Разместите [file_transfer.py](../scripts/desktop/file_transfer.py) рядом с [clipboard.py](../scripts/desktop/clipboard.py) **на обоих концах**. Сначала обновите Python-модули на машине, затем клиент ноутбука и бота. Для личных пространств нужен обновлённый [desk.py](../scripts/desktop/desk.py), который подключает модули только для чтения. После установки заново запустите сеансы. Проверка приёмника выполняется из корня проекта через `python3 -B scripts/desktop/test_file_transfer.py`.
+
+При запуске дисплея владельца установите `LANG=ru_RU.UTF-8 LC_ALL=ru_RU.UTF-8 LANGUAGE=ru:en` до старта XFCE. После запуска Xvfb выполните `setxkbmap -layout us,ru -option grp:alt_shift_toggle` внутри нужного DISPLAY с его XAUTHORITY.
+
+Графический клиент берите из [официальной версии ChatGPT для Linux](https://learn.chatgpt.com/docs/linux/linux-app). Проверьте подпись репозитория и контрольную сумму пакета. В пользовательской установке приложение находится в `/workspace/.karita-rdp/app/usr/lib/chatgpt/ChatGPT`, значок в `app/usr/share/pixmaps/chatgpt.png`. После установки снова выполните `python3 -I /workspace/.karita-rdp/desk.py setup` от имени владельца. Сеансы участников получают каталог приложения только для чтения при следующем запуске. Профили, авторизацию и каталоги настроек пользователя не переносите.
+
+При передаче крупных файлов используйте разные сокеты SSH ControlMaster в закрытом каталоге. В этой конфигурации для буфера используется `transfer-%C`, для экрана `display-%C`, для остальных задач `connection-%C`. Если сетевой доступ к OpenAI закрыт в настройках облачной среды, установка программы сама по себе его не меняет.
+
 ## Ярлык на ноутбуке
 
 Для Linux нужны FreeRDP 3, OpenSSH, Zenity, xdotool, notify-send и Python 3 с GTK 3. Сохраните [программу запуска](../scripts/desktop/karita-rdp) с правами 0700 и [панель буфера](../scripts/desktop/clipboard.py) под именем `karita-clipboard.py` в одном закрытом каталоге. В поле Exec ярлыка укажите абсолютный путь к программе запуска.
