@@ -11,8 +11,12 @@ import (
 func moscowDeadline(t time.Time) string { return t.In(moscow).Format("02.01 в 15:04:05 МСК") }
 
 func (b *Bot) grantMember(owner, target int64, mode string, duration time.Duration, repeat bool) {
+	b.grantMemberOn(owner, target, mode, duration, repeat, false)
+}
+
+func (b *Bot) grantMemberOn(owner, target int64, mode string, duration time.Duration, repeat, tailnet bool) {
 	d := &b.desktops
-	if owner != b.cfg.TelegramAdminID || target == owner || !b.studioCanUse(target) || !d.issue(target, mode, duration, repeat) {
+	if owner != b.cfg.TelegramAdminID || target == owner || !b.studioCanUse(target) || !d.issueOn(target, mode, duration, repeat, tailnet) {
 		if isDesk(mode) {
 			b.sendText(owner, "Личный стол не выдан. Проверьте два места в /rdp и права участника. При занятых местах действующие сеансы продолжают работать.")
 			return
@@ -37,6 +41,10 @@ func (b *Bot) grantMember(owner, target int64, mode string, duration time.Durati
 	if seat != 0 {
 		summary = fmt.Sprintf("Стол № %d. %s", seat, summary)
 		note = "Отдельный рабочий стол без интернета. Смена раскладки — Alt + Shift. Сохраняйте файлы в домашней папке. Окна закроются в конце срока."
+	}
+	summary += "\n" + routeLabel(tailnet)
+	if tailnet {
+		note += " Включите Tailscale и подключитесь к сети владельца до открытия ссылки."
 	}
 	notice := tg.NewMessage(target, "Рабочий стол доступен\n\n"+summary+"\n\n"+note+" Ссылку нельзя передавать другим.")
 	notice.ReplyMarkup = tg.NewInlineKeyboardMarkup(row(btn("Получить ссылку", "rdp:new")))
@@ -76,7 +84,7 @@ func (b *Bot) memberLink(id int64, replace string) {
 		return
 	}
 	link, mode := d.linkLocked(id)
-	until, limit, repeat, duration := g.until, g.tokenUntil, g.repeat, g.duration
+	until, limit, repeat, duration, tailnet := g.until, g.tokenUntil, g.repeat, g.duration, g.tailnet
 	d.mu.Unlock()
 	if link == "" {
 		b.sendText(id, "Не удалось получить ссылку. Попробуйте /rdp ещё раз.")
@@ -91,6 +99,10 @@ func (b *Bot) memberLink(id int64, replace string) {
 		link = strings.Replace(link, "/#", "/#desk/", 1)
 		note = "У вас свои окна и мышь. Сохраняйте файлы в домашней папке."
 	}
+	text += "\n" + routeLabel(tailnet)
+	if tailnet {
+		text += " · сначала подключитесь к сети владельца."
+	}
 	text += "\n\nОткройте до " + moscowDeadline(limit) + ". " + note + " После открытия отправьте число со страницы Карите в этом чате. Новая ссылка заменяет предыдущую."
 	rows := []buttons{row(tg.NewInlineKeyboardButtonURL("Открыть рабочий стол  →", link)), row(btn("Получить новую ссылку", "rdp:new"))}
 	msg := tg.NewMessage(id, text)
@@ -104,6 +116,10 @@ func (b *Bot) memberLink(id int64, replace string) {
 // A negative slot keeps the owner's private login independent of shared links.
 // Actual Telegram accounts and invitation targets must always have positive IDs.
 func (b *Bot) ownerLink(id int64) {
+	b.ownerLinkOn(id, false)
+}
+
+func (b *Bot) ownerLinkOn(id int64, tailnet bool) {
 	if id <= 0 || b.cfg == nil || id != b.cfg.TelegramAdminID || !b.auth.IsAdmin(id) {
 		return
 	}
@@ -112,7 +128,7 @@ func (b *Bot) ownerLink(id int64) {
 	duration := d.defaultTime()
 	rev := newSecret()
 	d.mu.Lock()
-	if d.origin == "" || rev == "" {
+	if d.routeLocked(tailnet) == "" || rev == "" {
 		d.mu.Unlock()
 		b.sendText(id, "Веб-вход недоступен. Проверьте /machine.")
 		return
@@ -126,11 +142,16 @@ func (b *Bot) ownerLink(id int64) {
 		old.close()
 	}
 	d.grants[slot] = freshGrant("control", rev, duration, invitationTTL, false)
+	d.grants[slot].tailnet = tailnet
 	url, _ := d.linkLocked(slot)
 	d.mu.Unlock()
 	if url == "" {
 		b.sendText(id, "Не удалось создать ссылку. Попробуйте /rdp me.")
 		return
 	}
-	b.card(id, 0, "<b>Мой вход  ·  "+durationLabel(duration)+"</b>\n\nОбщий экран с передачей файлов. Для отправки и скачивания нажмите «Буфер и файлы».\n\nВ течение 5 минут откройте ссылку и отправьте число со страницы сюда. Никому не пересылайте кнопку.", row(tg.NewInlineKeyboardButtonURL("Открыть рабочий стол  →", url)), row(btn("Получить новую ссылку", "k:self")))
+	again := "k:self"
+	if tailnet {
+		again = "k:selfvpn"
+	}
+	b.card(id, 0, "<b>"+routeLabel(tailnet)+"  ·  "+durationLabel(duration)+"</b>\n\nОбщий экран с передачей файлов. Для отправки и скачивания нажмите «Буфер и файлы».\n\nВ течение 5 минут откройте ссылку и отправьте число со страницы сюда. Никому не пересылайте кнопку.", row(tg.NewInlineKeyboardButtonURL("Открыть рабочий стол  →", url)), row(btn("Получить новую ссылку", again)))
 }

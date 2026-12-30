@@ -24,6 +24,7 @@ import (
 
 const (
 	desktopListen = "127.0.0.1:41487"
+	tailnetListen = "127.0.0.1:41488"
 	guestClient   = "/opt/karita-cloud/novnc"
 	invitationTTL = 5 * time.Minute
 	sessionTTL    = 15 * time.Minute
@@ -36,6 +37,7 @@ var guestHTML []byte
 // A personal pass survives disconnects until its fixed deadline. Each link still admits one connection.
 type desktopGrant struct {
 	mode, token, revision string
+	tailnet               bool
 	seat                  int
 	login                 *loginChallenge
 	desk                  *deskServer
@@ -52,6 +54,7 @@ type desktopGrant struct {
 type desktopAccess struct {
 	mu              sync.Mutex
 	origin          string
+	tailnetOrigin   string
 	grants          map[int64]*desktopGrant
 	defaultDuration time.Duration
 	settingsFile    string
@@ -85,9 +88,13 @@ func (d *desktopAccess) inviteFor(id int64, mode string, duration time.Duration)
 }
 
 func (d *desktopAccess) issue(id int64, mode string, duration time.Duration, repeat bool) bool {
+	return d.issueOn(id, mode, duration, repeat, false)
+}
+
+func (d *desktopAccess) issueOn(id int64, mode string, duration time.Duration, repeat, tailnet bool) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if duration < time.Minute || duration > maxSession || d.origin == "" || id <= 0 || (mode != "view" && mode != "control" && !(isDesk(mode) && repeat)) {
+	if duration < time.Minute || duration > maxSession || d.routeLocked(tailnet) == "" || id <= 0 || (mode != "view" && mode != "control" && !(isDesk(mode) && repeat)) {
 		return false
 	}
 	rev := newSecret()
@@ -110,6 +117,7 @@ func (d *desktopAccess) issue(id int64, mode string, duration time.Duration, rep
 		ttl = duration
 	}
 	g := freshGrant(mode, rev, duration, ttl, repeat)
+	g.tailnet = tailnet
 	d.grants[id] = g
 	if seat != 0 {
 		g.seat = seat
@@ -130,7 +138,7 @@ func (d *desktopAccess) link(id int64) (string, string) {
 
 func (d *desktopAccess) linkLocked(id int64) (string, string) {
 	g := d.grants[id]
-	if g == nil || g.ctx != nil || !time.Now().Before(g.until) {
+	if g == nil || d.routeLocked(g.tailnet) == "" || g.ctx != nil || !time.Now().Before(g.until) {
 		return "", ""
 	}
 	g.tokenUntil = time.Now().Add(invitationTTL)
@@ -141,19 +149,19 @@ func (d *desktopAccess) linkLocked(id int64) (string, string) {
 	if g.token == "" {
 		return "", ""
 	}
-	return d.origin + "/#" + g.token, g.mode
+	return d.routeLocked(g.tailnet) + "/#" + g.token, g.mode
 }
 
 // Reserve the link while SSH starts. Only a valid desktop handshake spends it.
-func (d *desktopAccess) reserve(token string) (int64, string, context.Context) {
+func (d *desktopAccess) reserve(token, origin string) (int64, string, context.Context) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if len(token) != 48 {
+	if len(token) != 48 || origin == "" {
 		return 0, "", nil
 	}
 	for id, g := range d.grants {
 		now := time.Now()
-		if g.token != token || g.ctx != nil || !now.Before(g.tokenUntil) || !now.Before(g.until) {
+		if g.token != token || d.routeLocked(g.tailnet) != origin || g.ctx != nil || !now.Before(g.tokenUntil) || !now.Before(g.until) {
 			continue
 		}
 		g.ctx, g.cancel = context.WithCancel(context.Background())
@@ -204,7 +212,7 @@ func (d *desktopAccess) list() string {
 		if id < 0 {
 			label = "Мой вход"
 		}
-		lines = append(lines, fmt.Sprintf("• %s · %s · %s", label, modeLabel(g.mode), state))
+		lines = append(lines, fmt.Sprintf("• %s · %s · %s", label, modeLabel(g.mode)+" · "+routeLabel(g.tailnet), state))
 	}
 	sort.Strings(lines)
 	if len(lines) == 0 {
@@ -218,6 +226,12 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 	duration := d.defaultTime()
 	if owner && len(args) > 0 {
 		switch args[0] {
+		case "vpn":
+			b.ownerLinkOn(id, true)
+			return
+		case "direct":
+			b.directHelp(id, 0)
+			return
 		case "me":
 			b.ownerLink(id)
 			return
@@ -279,21 +293,7 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 		return
 	}
 	if owner && len(args) == 2 && args[0] == "link" {
-		if !d.inviteFor(id, args[1], duration) {
-			b.sendText(id, "Проверьте режим и состояние /rdp.")
-			return
-		}
-		link, mode := d.link(id)
-		if link == "" {
-			b.sendText(id, "Не удалось создать ссылку.")
-			return
-		}
-		msg := tgbotapi.NewMessage(id, fmt.Sprintf("Гостевой вход · %s. Передача файлов через буфер выключена. Для собственного входа с файлами отправьте /rdp me.\n\nГость сообщит вам число со страницы. Отправьте его Карите, только если ожидаете этого гостя. Вход в течение 5 минут, сеанс %s. В режиме control доступны терминал и файлы. Отозвать — /rdp revoke %d\n%s", modeLabel(mode), durationLabel(duration), id, link))
-		msg.DisableWebPagePreview = true
-		msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(row(tgbotapi.NewInlineKeyboardButtonURL("Гостевая ссылка", link)), row(btn("🖥 Мой экран с файлами", "k:self")))
-		if _, err := b.api.Send(msg); err != nil {
-			d.revoke(id)
-		}
+		b.guestLink(id, args[1], duration, false)
 		return
 	}
 	if owner && len(args) == 2 {
@@ -322,7 +322,26 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 		b.memberLink(id, "")
 		return
 	}
-	b.sendText(id, "<b>Рабочие столы</b>\nГость увидит ваши открытые окна. Управление даёт доступ к файлам и терминалу agent. Выдавайте его только доверенным людям.\n\n<code>/rdp me</code> — открыть самому\n<code>/rdp desk ID 60</code> — отдельный стол на час\n<code>/rdp pass view ID 60</code> — повторные входы на час\n<code>/rdp view ID</code> — просмотр\n<code>/rdp control ID</code> — управление\n<code>/rdp link view</code> или <code>/rdp link control</code> — одноразовая ссылка для передачи гостю\n<code>/rdp revoke ID</code> — закрыть доступ\n<code>/rdp link view 60</code> — просмотр на час\n<code>/rdp default 60</code> — время новых подключений\n<code>/rdp extend ID 30</code> — добавить 30 минут\n<code>/rdp list</code> — состояние\n<code>/rdp close</code> — закрыть всем\n\n"+d.list())
+	b.sendText(id, "<b>Рабочие столы</b>\nГость увидит ваши открытые окна. Управление даёт доступ к файлам и терминалу agent. Выдавайте его только доверенным людям.\n\n<code>/rdp me</code> — открыть самому\n<code>/rdp vpn</code> — только Tailscale\n<code>/rdp direct</code> — напрямую с ноутбука\n<code>/rdp desk ID 60</code> — отдельный стол на час\n<code>/rdp pass view ID 60</code> — повторные входы на час\n<code>/rdp view ID</code> — просмотр\n<code>/rdp control ID</code> — управление\n<code>/rdp link view</code> или <code>/rdp link control</code> — одноразовая ссылка для передачи гостю\n<code>/rdp revoke ID</code> — закрыть доступ\n<code>/rdp link view 60</code> — просмотр на час\n<code>/rdp default 60</code> — время новых подключений\n<code>/rdp extend ID 30</code> — добавить 30 минут\n<code>/rdp list</code> — состояние\n<code>/rdp close</code> — закрыть всем\n\n"+d.list())
+}
+
+func (b *Bot) guestLink(id int64, mode string, duration time.Duration, tailnet bool) {
+	d := &b.desktops
+	if !d.issueOn(id, mode, duration, false, tailnet) {
+		b.sendText(id, "Проверьте режим и состояние /rdp.")
+		return
+	}
+	link, mode := d.link(id)
+	if link == "" {
+		b.sendText(id, "Не удалось создать ссылку.")
+		return
+	}
+	msg := tgbotapi.NewMessage(id, fmt.Sprintf("Гостевой вход · %s · %s. Передача файлов через буфер выключена. Для собственного входа с файлами отправьте /rdp me.\n\nГость сообщит вам число со страницы. Отправьте его Карите, только если ожидаете этого гостя. Вход в течение 5 минут, сеанс %s. В режиме control доступны терминал и файлы. Отозвать — /rdp revoke %d\n%s", modeLabel(mode), routeLabel(tailnet), durationLabel(duration), id, link))
+	msg.DisableWebPagePreview = true
+	msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(row(tgbotapi.NewInlineKeyboardButtonURL("Гостевая ссылка", link)), row(btn("🖥 Мой экран с файлами", "k:self")))
+	if _, err := b.api.Send(msg); err != nil {
+		d.revoke(id)
+	}
 }
 
 func (b *Bot) startDesktop(ctx context.Context) {
@@ -344,15 +363,59 @@ func (b *Bot) startDesktop(ctx context.Context) {
 		log.Print("[Desktop] listener unavailable")
 		return
 	}
+	// Only the dedicated loopback listener may consume private invitations.
+	// Host, Origin and forwarding headers are controlled by the requester.
+	var private net.Listener
+	privateOrigin := ""
+	if os.Getenv("KARITA_DESKTOP_TAILNET") == "1" && u.Port() != "11443" {
+		private, err = net.Listen("tcp", tailnetListen)
+		if err != nil {
+			log.Print("[Desktop] private listener unavailable")
+		} else {
+			privateOrigin = "https://" + net.JoinHostPort(u.Hostname(), "11443")
+		}
+	}
 	d := &b.desktops
 	d.mu.Lock()
 	d.settingsFile = "/opt/superbot/desktop-minutes"
 	if raw, err := os.ReadFile(d.settingsFile); err == nil {
 		d.defaultDuration = parseMinutes(strings.TrimSpace(string(raw)))
 	}
-	d.origin = origin
+	d.origin, d.tailnetOrigin = origin, privateOrigin
 	d.grants = make(map[int64]*desktopGrant)
 	d.mu.Unlock()
+	slots := make(chan struct{}, 12)
+	serve := func(listener net.Listener, address string) *http.Server {
+		srv := b.desktopServer(address, slots)
+		go func() {
+			if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
+				log.Print("[Desktop] service stopped")
+			}
+		}()
+		return srv
+	}
+	publicServer := serve(ln, origin)
+	var privateServer *http.Server
+	if private != nil {
+		privateServer = serve(private, privateOrigin)
+	}
+	go func() {
+		<-ctx.Done()
+		publicServer.Close()
+		if privateServer != nil {
+			privateServer.Close()
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, g := range d.grants {
+			g.close()
+		}
+		d.origin, d.tailnetOrigin = "", ""
+		d.grants = nil
+	}()
+}
+
+func (b *Bot) desktopServer(origin string, slots chan struct{}) *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -360,7 +423,7 @@ func (b *Bot) startDesktop(ctx context.Context) {
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline'; connect-src 'self' wss://"+u.Host+"; img-src 'self' blob: data:; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline'; connect-src 'self' wss://"+strings.TrimPrefix(origin, "https://")+"; img-src 'self' blob: data:; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
 		w.Write(guestHTML)
 	})
 	files := http.FileServer(http.Dir(guestClient))
@@ -373,7 +436,6 @@ func (b *Bot) startDesktop(ctx context.Context) {
 			files.ServeHTTP(w, r)
 		})
 	}
-	slots := make(chan struct{}, 12)
 	mux.HandleFunc("GET /session", func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case slots <- struct{}{}:
@@ -384,23 +446,7 @@ func (b *Bot) startDesktop(ctx context.Context) {
 		}
 		b.guestSocket(w, r, origin)
 	})
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, WriteTimeout: 20 * time.Second, MaxHeaderBytes: 16384}
-	go func() {
-		<-ctx.Done()
-		srv.Close()
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		for _, g := range d.grants {
-			g.close()
-		}
-		d.origin = ""
-		d.grants = nil
-	}()
-	go func() {
-		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			log.Print("[Desktop] service stopped")
-		}
-	}()
+	return &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, WriteTimeout: 20 * time.Second, MaxHeaderBytes: 16384}
 }
 
 func (b *Bot) guestSocket(w http.ResponseWriter, r *http.Request, origin string) {
@@ -423,7 +469,7 @@ func (b *Bot) serveGuest(w http.ResponseWriter, r *http.Request, origin, executa
 	reject := func(code int, reason string) {
 		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(time.Second))
 	}
-	id, mode, ctx := b.desktops.reserve(string(token))
+	id, mode, ctx := b.desktops.reserve(string(token), origin)
 	if ctx == nil {
 		reject(4001, "invalid")
 		return

@@ -203,11 +203,11 @@ func TestPassRejectsInFlightRevocation(t *testing.T) {
 	d.issue(2, "view", time.Minute, true)
 	link, _ := d.link(2)
 	token := strings.Split(link, "#")[1]
-	_, _, ctx := d.reserve(token)
+	_, _, ctx := d.reserve(token, d.origin)
 	if ctx == nil {
 		t.Fatal("reserve")
 	}
-	if _, _, other := d.reserve(token); other != nil {
+	if _, _, other := d.reserve(token, d.origin); other != nil {
 		t.Fatal("double reservation")
 	}
 	d.revoke(2)

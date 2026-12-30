@@ -13,6 +13,9 @@ header strong{font-size:19px;letter-spacing:-.03em}
 header svg{width:30px}
 #state{margin-left:auto;font-size:14px;color:#acc3d6}
 #clock{font-variant-numeric:tabular-nums;color:var(--mint)}
+#network{display:inline-flex;align-items:center;gap:7px;color:var(--mint);background:#143534;border:1px solid #265451;padding:4px 10px;border-radius:20px;font-size:13px;font-weight:600}
+#network svg{width:14px}
+@media(max-width:750px){header.live #network{display:none}}
 main{margin:auto;padding:2rem 1.25rem 3.5rem;width:min(100%,32rem);text-align:center}
 .scene{width:min(100%,300px);display:block;margin:auto}
 h1{font-size:clamp(23px,5.6vw,35px);letter-spacing:-.04em;margin:.9rem 0 .65rem;line-height:1.2}
@@ -87,7 +90,9 @@ header.live{padding:7px 12px;gap:8px;flex-wrap:wrap}
 </style>
 <header>
 <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="10" fill="#83efd0"/><path d="M10 8v16m13-16-12 9m5-4 7 11" fill="none" stroke="#092934" stroke-width="3" stroke-linecap="round"/></svg>
-<strong>Карита</strong><span id="state" role="status">Гостевой вход</span>
+<strong>Карита</strong>
+<span hidden id="network" title="Закрытая ссылка через сервер Кариты"><svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="7" width="11" height="8" rx="2"/><path d="M5 7V4.5a3 3 0 0 1 6 0V7M8 10v2"/></svg>Tailscale</span>
+<span id="state" role="status">Гостевой вход</span>
 <span hidden id="clock"></span>
 <a id="images" hidden target="_blank" rel="noopener noreferrer">Студия</a>
 <button id="internet" hidden>Интернет</button>
@@ -161,12 +166,21 @@ header.live{padding:7px 12px;gap:8px;flex-wrap:wrap}
 </dialog>
 <script type="module">
 const el=id=>document.getElementById(id)
+const tailnet=location.port==='11443'
+if(tailnet){
+ el('network').hidden=false
+ el('state').textContent='Закрытый вход'
+ el('title').textContent='Рабочий стол через Tailscale'
+ el('info').textContent='Подключение к сети есть. Для входа откройте свою ссылку из Кариты. Участникам доступна команда /rdp, владельцу — /rdp vpn.'
+ el('note').textContent='Подтверждение в Telegram · Ссылка на 5 минут'
+}
 const personal=location.hash.startsWith('#desk/')
 let token=location.hash.slice(personal?6:1)
 history.replaceState(null,'','/')
 const main=document.querySelector('main')
 const header=document.querySelector('header')
 if(/^[a-f0-9]{48}$/.test(token)){
+ if(tailnet)el('note').textContent='Оставьте Tailscale включённым до конца сеанса'
  el('info').textContent='Экран видят и другие участники. Не вводите личные данные. После выхода получите новую ссылку через Кариту.'
  if(personal){
   el('title').textContent='Личный рабочий стол'

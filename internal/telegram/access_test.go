@@ -23,7 +23,7 @@ func testDesktop() *desktopAccess {
 }
 
 func (d *desktopAccess) claim(token string) (int64, string, context.Context) {
-	id, mode, ctx := d.reserve(token)
+	id, mode, ctx := d.reserve(token, d.origin)
 	if ctx == nil || !d.activate(id, ctx) {
 		return 0, "", nil
 	}

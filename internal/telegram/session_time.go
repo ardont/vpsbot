@@ -179,7 +179,7 @@ func (d *desktopAccess) sessionRows(owner int64, names map[int64]string) ([]butt
 		if id == -owner {
 			label = "Мой вход"
 		} else if id == owner {
-			label = "Прямая ссылка"
+			label = "Гостевая ссылка"
 		}
 		state := "ожидает входа"
 		if g.repeat {
@@ -196,6 +196,9 @@ func (d *desktopAccess) sessionRows(owner int64, names map[int64]string) ([]butt
 				state = "онлайн до " + g.until.In(moscow).Format("15:04")
 			}
 		}
+		if g.tailnet {
+			label = "🔒 " + label
+		}
 		rows = append(rows, row(btn(label+"  ·  "+state+"  ›", "k:session:"+who)))
 	}
 	return rows, active, pending, reserved
@@ -208,11 +211,18 @@ func (b *Bot) guestPanel(id int64, mid int) {
 		names[u.ID] = userLabel(u)
 	}
 	rows, active, pending, reserved := d.sessionRows(id, names)
-	text := fmt.Sprintf("<b>Рабочие столы</b>   ·   свободно %d из 2\n\nПодключено  <b>%d</b>     Могут войти  <b>%d</b>\n\n<b>Для себя</b> нажмите «Мой экран с файлами» или отправьте /rdp me. По гостевой ссылке передача файлов через буфер выключена.\n\n<b>Для параллельной работы</b> выберите участника и пространство 1 или 2. Папка с файлами закреплена за человеком. Для входа нужен код в Telegram.\n\n<b>Общий экран</b> и прямые ссылки показывают ваш рабочий стол. Управление даёт доступ к файлам машины, включая папки участников.", 2-reserved, active, pending)
+	text := fmt.Sprintf("<b>Рабочие столы</b>   ·   свободно %d из 2\nПодключено  <b>%d</b>     Могут войти  <b>%d</b>\n\n<b>Для себя</b> выберите вход с файлами или прямой RDP на своём ноутбуке.\n\n<b>Для участника</b> выберите личный стол, время и способ входа. Для параллельной работы выдайте разные столы.\n\n<b>Гостевые ссылки</b> показывают общий экран. Управление открывает терминал и файлы машины.", 2-reserved, active, pending)
+	if d.hasTailnet() {
+		text += "\n\n🔒 Tailscale — только внутри сети. Обе браузерные ссылки идут через сервер Кариты с подтверждением в Telegram."
+	}
 	if active+pending > 0 {
 		text += "\n\nНажмите на запись, чтобы продлить или отозвать доступ. Время по Москве."
 	}
-	rows = append(rows, row(btn("🖥 Мой экран с файлами", "k:self"), btn("🎨 ChatGPT", "st_gpt_image")))
+	owner := row(btn("🖥 Мой экран с файлами", "k:self"))
+	if d.hasTailnet() {
+		owner = append(owner, btn("🔒 Мой вход · Tailscale", "k:selfvpn"))
+	}
+	rows = append(rows, owner, row(btn("💻 Напрямую с ноутбука", "k:direct"), btn("🎨 ChatGPT", "st_gpt_image")))
 	rows = append(rows, row(btn("👥 Выдать доступ участнику", "k:people")), row(btn("Гостю · просмотр", "k:linkview"), btn("Гостю · управление", "k:linkcontrol")), row(btn("Длительность  ·  "+durationLabel(d.defaultTime()), "k:default")), row(btn("Проверить машину", "k:probe"), btn("↻ Обновить", "k:guests")))
 	if active+pending > 0 {
 		rows = append(rows, row(btn("Закрыть доступ всем", "k:close")))
@@ -230,16 +240,17 @@ func (b *Bot) sessionCard(id int64, mid int, target int64) {
 		b.guestPanel(id, mid)
 		return
 	}
-	repeat, seat := g.repeat, g.seat
+	repeat, seat, tailnet := g.repeat, g.seat, g.tailnet
 	active, mode, rev, until, duration := g.ctx != nil && g.token == "", g.mode, g.revision, g.until, g.duration
 	d.mu.Unlock()
 	who := fmt.Sprintf("Пользователь  <code>%d</code>", target)
 	if -id == target {
 		who = "Мой вход"
 	} else if id == target {
-		who = "Прямая ссылка владельца"
+		who = "Гостевая ссылка владельца"
 	}
 	title := fmt.Sprintf("<b>%s</b>   ·   %s\n%s\n\n", modeLabel(mode), durationLabel(duration), who)
+	title += routeLabel(tailnet) + "\n"
 	var rows []buttons
 	suffix := fmt.Sprintf(":%d:%s", target, rev)
 	if seat != 0 {
@@ -292,7 +303,7 @@ func (b *Bot) askAccess(id int64, mid int, target int64, mode string, duration t
 	}
 	who := fmt.Sprintf("Участник  <code>%d</code>", target)
 	if target == id {
-		who = "Прямая ссылка · вы подтверждаете вход гостя числом в личном чате с Каритой."
+		who = "Гостевая ссылка · вы подтверждаете вход гостя числом в личном чате с Каритой."
 	}
 	kind, option, how := "timed", "duration", "Один вход в течение 5 минут. Таймер сеанса пойдёт с подключения."
 	if repeat {
@@ -310,11 +321,16 @@ func (b *Bot) askAccess(id int64, mid int, target int64, mode string, duration t
 		rows = append(rows, row(btn(mark(!repeat)+"Один вход", "k:duration"+suffix), btn(mark(repeat)+"Входить повторно", "k:pass"+suffix)))
 	}
 	rows = append(rows, durationRows(duration, fmt.Sprintf("k:%s:%d:%s:", option, target, mode))...)
-	rows = append(rows, row(btn("Выдать на "+durationLabel(duration), "k:yes:"+token), btn("Отмена", "k:no:"+token)))
+	if b.desktops.hasTailnet() {
+		text += "\n\n<b>Как выдать доступ?</b> Tailscale требует подключения к вашей сети. Обычная ссылка Кариты открывается через интернет. Оба варианта требуют код в Telegram."
+		rows = append(rows, row(btn("🔒 Только Tailscale · "+durationLabel(duration), "k:yesvpn:"+token)), row(btn("🌐 Через Кариту · "+durationLabel(duration), "k:yes:"+token)), row(btn("Отмена", "k:no:"+token)))
+	} else {
+		rows = append(rows, row(btn("Выдать на "+durationLabel(duration), "k:yes:"+token), btn("Отмена", "k:no:"+token)))
+	}
 	b.card(id, mid, text, rows...)
 }
 
-func (b *Bot) guestAction(id int64, mid int, a panelAction) {
+func (b *Bot) guestAction(id int64, mid int, a panelAction, tailnet bool) {
 	mode, duration, ok := strings.Cut(a.value, ":")
 	if !ok || parseMinutes(duration) == 0 {
 		return
@@ -323,9 +339,9 @@ func (b *Bot) guestAction(id int64, mid int, a panelAction) {
 		if a.kind != "timed" {
 			return
 		}
-		b.desktopCommand(id, true, []string{"link", mode, duration})
+		b.guestLink(id, mode, parseMinutes(duration), tailnet)
 	} else {
-		b.grantMember(id, a.target, mode, parseMinutes(duration), a.kind == "pass")
+		b.grantMemberOn(id, a.target, mode, parseMinutes(duration), a.kind == "pass", tailnet)
 	}
 	b.guestPanel(id, mid)
 }

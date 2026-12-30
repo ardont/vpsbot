@@ -35,7 +35,7 @@ func TestVerifyFromPrivateChat(t *testing.T) {
 		t.Fatal("seat selection")
 	}
 	link, _ := d.link(2)
-	_, _, ctx := d.reserve(strings.Split(link, "#")[1])
+	_, _, ctx := d.reserve(strings.Split(link, "#")[1], d.origin)
 	if d.clipCommand(2, ctx) != "" {
 		t.Fatal("clipboard before activation")
 	}
@@ -62,7 +62,7 @@ func TestVerifyFromPrivateChat(t *testing.T) {
 	}
 	d.finish(2, ctx)
 	link, _ = d.link(2)
-	_, _, ctx = d.reserve(strings.Split(link, "#")[1])
+	_, _, ctx = d.reserve(strings.Split(link, "#")[1], d.origin)
 	c = d.challenge(2, ctx)
 	c.until = time.Now().Add(-1 * time.Second)
 	if ok, _ := d.confirm(2, c.code); ok {
@@ -71,7 +71,7 @@ func TestVerifyFromPrivateChat(t *testing.T) {
 	d.finish(2, ctx)
 	d.issue(2, "view", time.Minute, true)
 	link, _ = d.link(2)
-	_, _, ctx = d.reserve(strings.Split(link, "#")[1])
+	_, _, ctx = d.reserve(strings.Split(link, "#")[1], d.origin)
 	c = d.challenge(2, ctx)
 	for range 3 {
 		d.confirm(2, "000000")
@@ -131,13 +131,13 @@ func TestNewOwnerLinkCancelsConfirmation(t *testing.T) {
 	d := &b.desktops
 	defer d.revokeAll()
 	b.ownerLink(1)
-	_, _, ctx := d.reserve(d.grants[-1].token)
+	_, _, ctx := d.reserve(d.grants[-1].token, d.origin)
 	c := d.challenge(-1, ctx)
 	b.ownerLink(1)
 	if ok, _ := d.confirm(1, c.code); ok || ctx.Err() == nil {
 		t.Fatal("stale confirmation")
 	}
-	_, _, ctx = d.reserve(d.grants[-1].token)
+	_, _, ctx = d.reserve(d.grants[-1].token, d.origin)
 	c = d.challenge(-1, ctx)
 	if ok, _ := d.confirm(1, c.code); !ok {
 		t.Fatal("owner confirmation")

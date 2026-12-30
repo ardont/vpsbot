@@ -244,7 +244,7 @@ func (b *Bot) panelCallback(cb *tg.CallbackQuery, answer func(string, bool)) boo
 	}
 	parts := strings.Split(data, ":")
 	op := parts[1]
-	if op == "yes" || op == "no" {
+	if op == "yes" || op == "yesvpn" || op == "no" {
 		if len(parts) != 3 {
 			return true
 		}
@@ -256,6 +256,15 @@ func (b *Bot) panelCallback(cb *tg.CallbackQuery, answer func(string, bool)) boo
 		if op == "no" {
 			answer("Отменено", false)
 			b.editOrSendMenu(id, mid, panelTitle)
+			return true
+		}
+		if op == "yesvpn" {
+			if (a.kind != "timed" && a.kind != "pass") || !b.desktops.hasTailnet() {
+				answer("Закрытый вход недоступен. Доступ не выдан.", true)
+				return true
+			}
+			answer("Выдаю доступ через Tailscale", false)
+			b.guestAction(id, mid, a, true)
 			return true
 		}
 		answer("Выполняю…", false)
@@ -272,6 +281,10 @@ func (b *Bot) panelCallback(cb *tg.CallbackQuery, answer func(string, bool)) boo
 		b.people(id, mid, int(target))
 	case "self":
 		b.ownerLink(id)
+	case "selfvpn":
+		b.ownerLinkOn(id, true)
+	case "direct":
+		b.directHelp(id, mid)
 	case "guests":
 		b.guestPanel(id, mid)
 	case "close":
@@ -442,7 +455,7 @@ func (b *Bot) applyOwner(id int64, mid int, a panelAction) {
 	case "cloud":
 		err = b.auth.SetFeature(id, target, "cloud", true)
 	case "timed", "pass":
-		b.guestAction(id, mid, a)
+		b.guestAction(id, mid, a, false)
 		return
 	case "script":
 		b.executeCloudScript(id, mid, a.value)
