@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -23,11 +24,13 @@ const (
 
 // User represents an authorized user in the system.
 type User struct {
-	ID          int64     `json:"id"`
-	Username    string    `json:"username,omitempty"`
-	GitHubLogin string    `json:"github_login,omitempty"`
-	Role        Role      `json:"role"`
-	CreatedAt   time.Time `json:"created_at"`
+	Features    FeaturePolicy `json:"features,omitempty"`
+	ImageAccess string        `json:"image_access,omitempty"`
+	ID          int64         `json:"id"`
+	Username    string        `json:"username,omitempty"`
+	GitHubLogin string        `json:"github_login,omitempty"`
+	Role        Role          `json:"role"`
+	CreatedAt   time.Time     `json:"created_at"`
 }
 
 // InviteCode represents a temporary access token for registration.
@@ -62,26 +65,39 @@ func NewStore(filePath string, defaultAdminID int64) (*Store, error) {
 	}
 
 	// Try reading existing file
-	if data, err := os.ReadFile(cleanPath); err == nil {
-		_ = json.Unmarshal(data, s)
+	data, err := os.ReadFile(cleanPath)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
 	}
-
-	if s.Users == nil {
-		s.Users = make(map[int64]*User)
+	needsSave := os.IsNotExist(err)
+	if !needsSave {
+		s.Users = nil
+		if err = json.Unmarshal(data, s); err != nil {
+			return nil, fmt.Errorf("read %s: %w", cleanPath, err)
+		}
+		if s.Users == nil {
+			return nil, fmt.Errorf("missing Users in %s", cleanPath)
+		}
+		for id, entry := range s.Users {
+			if entry == nil {
+				return nil, fmt.Errorf("null record %d in %s", id, cleanPath)
+			}
+		}
 	}
 	if s.Invites == nil {
 		s.Invites = make(map[string]*InviteCode)
 	}
-
 	// Guarantee default admin is always present and active without wiping username or GitHub binding.
 	if defaultAdminID > 0 {
 		if existing, ok := s.Users[defaultAdminID]; ok && existing != nil {
+			needsSave = needsSave || existing.ID != defaultAdminID || existing.Role != RoleAdmin || existing.CreatedAt.IsZero()
 			existing.ID = defaultAdminID
 			existing.Role = RoleAdmin
 			if existing.CreatedAt.IsZero() {
 				existing.CreatedAt = time.Now()
 			}
 		} else {
+			needsSave = true
 			s.Users[defaultAdminID] = &User{
 				ID:        defaultAdminID,
 				Role:      RoleAdmin,
@@ -90,7 +106,11 @@ func NewStore(filePath string, defaultAdminID int64) (*Store, error) {
 		}
 	}
 
-	_ = s.save()
+	if needsSave {
+		if err = s.save(); err != nil {
+			return nil, err
+		}
+	}
 	return s, nil
 }
 
@@ -167,6 +187,10 @@ func (s *Store) BindGitHubLogin(id int64, githubLogin string, role Role) error {
 	} else {
 		existing.GitHubLogin = githubLogin
 		if role != "" && id != s.adminID {
+			if existing.Role != role {
+				existing.ImageAccess = ""
+				existing.Features = FeaturePolicy{}
+			}
 			existing.Role = role
 		}
 	}
@@ -178,14 +202,24 @@ func (s *Store) AddUser(id int64, username string, role Role) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if id <= 0 || (id == s.adminID && role != RoleAdmin) {
+		return fmt.Errorf("недопустимый ID или роль владельца")
+	}
 	if role == "" {
 		role = RoleUser
 	}
 
+	original := s.Users[id]
 	var ghLogin string
+	var access string
+	var features FeaturePolicy
 	createdAt := time.Now()
 	if prev, ok := s.Users[id]; ok && prev != nil {
 		ghLogin = prev.GitHubLogin
+		if role == RoleUser && prev.Role == role {
+			access = prev.ImageAccess
+			features = prev.Features
+		}
 		if username == "" {
 			username = prev.Username
 		}
@@ -198,11 +232,36 @@ func (s *Store) AddUser(id int64, username string, role Role) error {
 		ID:          id,
 		Username:    username,
 		GitHubLogin: ghLogin,
-		Role:        role,
-		CreatedAt:   createdAt,
+		ImageAccess: access, Features: features,
+		Role:      role,
+		CreatedAt: createdAt,
 	}
 
-	return s.save()
+	if err := s.save(); err != nil {
+		if original == nil {
+			delete(s.Users, id)
+		} else {
+			s.Users[id] = original
+		}
+		return err
+	}
+	return nil
+}
+
+// TouchUsername updates a user's Telegram username in memory and on disk when changed.
+func (s *Store) TouchUsername(id int64, username string) {
+	username = strings.TrimPrefix(strings.TrimSpace(username), "@")
+	if id <= 0 || username == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.Users[id]
+	if !ok || u == nil || u.Username == username {
+		return
+	}
+	u.Username = username
+	_ = s.save()
 }
 
 // RemoveUser deletes a user from the whitelist.
@@ -214,8 +273,15 @@ func (s *Store) RemoveUser(id int64) error {
 		return fmt.Errorf("нельзя удалить главного администратора системы")
 	}
 
+	old := s.Users[id]
 	delete(s.Users, id)
-	return s.save()
+	if err := s.save(); err != nil {
+		if old != nil {
+			s.Users[id] = old
+		}
+		return err
+	}
+	return nil
 }
 
 // GetUser returns user info if present in whitelist.
@@ -224,7 +290,8 @@ func (s *Store) GetUser(userID int64) *User {
 	defer s.mu.RUnlock()
 
 	if u, exists := s.Users[userID]; exists {
-		return u
+		copy := *u
+		return &copy
 	}
 	return nil
 }
@@ -236,7 +303,8 @@ func (s *Store) ListUsers() []*User {
 
 	list := make([]*User, 0, len(s.Users))
 	for _, u := range s.Users {
-		list = append(list, u)
+		copy := *u
+		list = append(list, &copy)
 	}
 	return list
 }
@@ -273,7 +341,7 @@ func (s *Store) RedeemInvite(code string, userID int64, username string) error {
 	defer s.mu.Unlock()
 
 	if prev, ok := s.Users[userID]; ok && prev != nil {
-		if prev.Role == RoleLearner || prev.Role == RoleJobseeker || prev.Role == RoleAdmin {
+		if prev.Role != "" {
 			return fmt.Errorf("для роли %s активация обычного инвайта запрещена", prev.Role)
 		}
 	}
@@ -303,13 +371,41 @@ func (s *Store) RedeemInvite(code string, userID int64, username string) error {
 }
 
 func (s *Store) save() error {
-	dir := filepath.Dir(s.filePath)
-	_ = os.MkdirAll(dir, 0750)
-
-	data, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(s.filePath, data, 0600)
+	return saveJSON(s.filePath, s)
 }
 
+// ImageAccess is independent of permission to manage the server.
+func (s *Store) ImageAccess(id int64) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if id > 0 && id == s.adminID {
+		return "both"
+	}
+	u := s.Users[id]
+	if u != nil && u.Role == RoleUser && u.ImageAccess != "" {
+		return u.ImageAccess
+	}
+	return "off"
+}
+
+func (s *Store) SetImageAccess(actor, id int64, access string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u := s.Users[id]
+	if actor <= 0 || actor != s.adminID || u == nil || u.Role != RoleUser {
+		return fmt.Errorf("нужен владелец и зарегистрированный обычный пользователь")
+	}
+	switch access {
+	case "openai", "gemini", "both", "off":
+	default:
+		return fmt.Errorf("выберите openai, gemini, both или off")
+	}
+	next := *u
+	next.ImageAccess = access
+	s.Users[id] = &next
+	if err := s.save(); err != nil {
+		s.Users[id] = u
+		return err
+	}
+	return nil
+}

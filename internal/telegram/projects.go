@@ -3,6 +3,7 @@ package telegram
 import (
 	"archive/zip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"html"
 	"io"
@@ -310,7 +311,7 @@ func (b *Bot) showProjectSchedules(chatID int64, msgID int, projectName string) 
 			}
 			lastRun := "еще не запускалась"
 			if s.LastRunAt != nil {
-				lastRun = s.LastRunAt.Format("02.01 15:04")
+				lastRun = s.LastRunAt.In(moscow).Format("02.01 15:04 МСК")
 			}
 			sb.WriteString(fmt.Sprintf("%d. %s <b>%s</b>\n", i+1, statusIcon, html.EscapeString(s.Command)))
 			sb.WriteString(fmt.Sprintf("   • Расписание: <code>%s</code>\n", html.EscapeString(s.CronExpr)))
@@ -347,84 +348,67 @@ func (b *Bot) showProjectSchedules(chatID int64, msgID int, projectName string) 
 // Выполнение Скриптов и Безопасность
 // ==============================================================================
 
-func (b *Bot) handleRunScript(chatID, userID int64, projectName, scriptName string, forceDanger bool) {
-	proj, ok := b.projMgr.GetProject(projectName)
-	if !ok {
-		b.sendText(chatID, "❌ Проект не найден.")
+type scriptJob struct {
+	Name, Project, Ext, Schedule string
+	Data                         []byte
+}
+
+var interpreters = map[string]string{".py": "/usr/bin/python3 -I -", ".sh": "/bin/bash --noprofile --norc -s", ".js": "/workspace/.karita-jobs/node -"}
+
+func (b *Bot) handleRunScript(chatID, userID int64, projectName, scriptName string, _ bool) {
+	if userID <= 0 || userID != chatID || userID != b.cfg.TelegramAdminID || !b.auth.IsAdmin(userID) {
+		b.sendText(chatID, "Запуск доступен владельцу в личном чате.")
 		return
 	}
+	if !cloudEnabled() {
+		b.sendText(chatID, "Облачные процессы выключены. Проверьте /machine.")
+		return
+	}
+	b.askScript(userID, projectName, scriptName, "")
+}
 
-	scriptPath := filepath.Join(proj.Path, filepath.Base(scriptName))
+func (b *Bot) askScript(userID int64, projectName, scriptName, expr string) {
+	job, err := b.readScript(projectName, scriptName)
+	if err != nil {
+		b.sendText(userID, err.Error())
+		return
+	}
+	job.Schedule = expr
+	warning := fmt.Sprintf("<b>%s</b>  ·  <code>%s</code>\n\nЗапустить этот файл на облачной машине с правами agent? Скрипт получит доступ к файлам машины. Переносится только сам файл. Лимит 50 секунд.", html.EscapeString(projectName), html.EscapeString(scriptName))
+	if danger, reason := projects.CheckContentSafety(string(job.Data)); danger {
+		warning += "\n\n⚠️ " + html.EscapeString(reason)
+	}
+	if expr != "" {
+		warning += "\n\n<b>Повторять по расписанию МСК</b>  <code>" + html.EscapeString(expr) + "</code>"
+	}
+	snapshot, _ := json.Marshal(job)
+	b.askOwner(userID, 0, panelAction{"script", string(snapshot), userID}, warning)
+}
 
-	// Safety check
-	if !forceDanger {
-		isDangerous, reason := projects.CheckFileSafety(scriptPath)
-		if isDangerous {
-			var sb strings.Builder
-			sb.WriteString("⚠️ <b>Внимание! Потенциально опасный скрипт</b>\n\n")
-			sb.WriteString(fmt.Sprintf("📁 Проект: <b>%s</b>\n", html.EscapeString(proj.Name)))
-			sb.WriteString(fmt.Sprintf("📄 Скрипт: <code>%s</code>\n", html.EscapeString(scriptName)))
-			sb.WriteString(fmt.Sprintf("🚨 <b>Причина:</b> %s\n\n", html.EscapeString(reason)))
-			sb.WriteString("Скрипт содержит деструктивные команды. Вы действительно уверены, что хотите его выполнить?")
-
-			markup := tgbotapi.NewInlineKeyboardMarkup(
-				tgbotapi.NewInlineKeyboardRow(
-					tgbotapi.NewInlineKeyboardButtonData("⚠️ Да, выполнить!", fmt.Sprintf("proj_run_force:%s:%s", proj.Name, scriptName)),
-					tgbotapi.NewInlineKeyboardButtonData("❌ Отмена", "proj_open:"+proj.Name),
-				),
-			)
-			msg := tgbotapi.NewMessage(chatID, sb.String())
-			msg.ParseMode = "HTML"
-			msg.ReplyMarkup = markup
-			_, _ = b.api.Send(msg)
+func (b *Bot) executeCloudScript(id int64, mid int, snapshot string) {
+	var job scriptJob
+	if !cloudEnabled() || id != b.cfg.TelegramAdminID || json.Unmarshal([]byte(snapshot), &job) != nil || interpreters[job.Ext] == "" {
+		return
+	}
+	if job.Schedule != "" {
+		if err := b.projMgr.AddCloudSchedule(job.Project, job.Schedule, job.Name, job.digest()); err != nil {
+			b.sendText(id, "Расписание не сохранено. "+html.EscapeString(err.Error()))
 			return
 		}
+		b.showProjectSchedules(id, mid, job.Project)
+		return
 	}
-
-	_ = b.sendTyping(chatID)
-	statusMsg, _ := b.api.Send(tgbotapi.NewMessage(chatID, fmt.Sprintf("⚡ <i>Запускаю %s в проекте %s...</i>", html.EscapeString(scriptName), html.EscapeString(projectName))))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	output, duration, err := b.projMgr.ExecuteScript(ctx, projectName, scriptName, nil)
-
-	if statusMsg.MessageID > 0 {
-		_, _ = b.api.Request(tgbotapi.NewDeleteMessage(chatID, statusMsg.MessageID))
-	}
-
-	statusEmoji := "✅"
-	statusText := "Выполнен успешно"
+	b.card(id, mid, "<b>Машина</b>  ·  Выполняю скрипт…", row(btn("Статус", "k:machine")))
+	out, err := b.runCloudScript(context.Background(), job)
+	status := "Готово"
 	if err != nil {
-		statusEmoji = "⚠️"
-		statusText = fmt.Sprintf("Ошибка: %s", err.Error())
+		status = "Ошибка или превышен лимит"
 	}
-
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("%s <b>Результат выполнения %s</b>\n", statusEmoji, html.EscapeString(scriptName)))
-	sb.WriteString(fmt.Sprintf("📁 Проект: <code>%s</code> | ⏱ <i>%.2f сек</i>\n", html.EscapeString(projectName), duration.Seconds()))
-	sb.WriteString(fmt.Sprintf("Статус: <b>%s</b>\n\n", html.EscapeString(statusText)))
-
-	if output != "" {
-		if len(output) > 3000 {
-			output = output[:2900] + "\n... (вывод обрезан из-за лимита Telegram)"
-		}
-		sb.WriteString("<b>Вывод:</b>\n<pre>" + html.EscapeString(output) + "</pre>")
-	} else {
-		sb.WriteString("<i>Скрипт завершился без вывода в консоль.</i>")
+	text := []rune(strings.ToValidUTF8(string(out), "�"))
+	if len(text) > 1500 {
+		text = append(text[:1500], '…')
 	}
-
-	markup := tgbotapi.NewInlineKeyboardMarkup(
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🔄 Запустить снова", fmt.Sprintf("proj_run:%s:%s", proj.Name, scriptName)),
-			tgbotapi.NewInlineKeyboardButtonData("🔙 К проекту", "proj_open:"+proj.Name),
-		),
-	)
-
-	msg := tgbotapi.NewMessage(chatID, sb.String())
-	msg.ParseMode = "HTML"
-	msg.ReplyMarkup = markup
-	_, _ = b.api.Send(msg)
+	b.card(id, mid, fmt.Sprintf("<b>%s</b>  ·  %s\n<pre>%s</pre>", status, html.EscapeString(job.Name), html.EscapeString(string(text))), row(btn("‹ Машина", "k:machine"), btn("Проекты", "menu_projects")))
 }
 
 // ==============================================================================

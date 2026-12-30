@@ -17,7 +17,8 @@ type TextQuote struct {
 // IncomingMessage wraps tgbotapi.Message with native Telegram quote support.
 type IncomingMessage struct {
 	tgbotapi.Message
-	Quote *TextQuote `json:"quote,omitempty"`
+	Quote         *TextQuote `json:"quote,omitempty"`
+	ForwardOrigin *struct{}  `json:"forward_origin,omitempty"`
 }
 
 // IncomingUpdate wraps tgbotapi.Update with custom Message decoding.

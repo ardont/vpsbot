@@ -16,29 +16,14 @@ import (
 )
 
 func (b *Bot) getAdminPersistentKeyboard() tgbotapi.ReplyKeyboardMarkup {
+	key := tgbotapi.NewKeyboardButton
 	keyboard := tgbotapi.NewReplyKeyboard(
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("📂 Проекты"),
-			tgbotapi.NewKeyboardButton("📬 Почта"),
-			tgbotapi.NewKeyboardButton("📊 Статус"),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("📦 Бэкап"),
-			tgbotapi.NewKeyboardButton("⚡ Приоритеты"),
-			tgbotapi.NewKeyboardButton("🛡 Защита"),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("🧹 Очистить RAM"),
-			tgbotapi.NewKeyboardButton("🔄 Новый диалог"),
-			tgbotapi.NewKeyboardButton("⚙️ Меню"),
-		),
-		tgbotapi.NewKeyboardButtonRow(
-			tgbotapi.NewKeyboardButton("🎓 Обучение"),
-			tgbotapi.NewKeyboardButton("🖥 Сервер"),
-		),
+		tgbotapi.NewKeyboardButtonRow(key("🎨 Студия"), key("🔍 Поиск")),
+		tgbotapi.NewKeyboardButtonRow(key("📂 Проекты"), key("📊 Статус")),
+		tgbotapi.NewKeyboardButtonRow(key("🎓 Обучение"), key("⚙️ Меню")),
 	)
 	keyboard.ResizeKeyboard = true
-	keyboard.InputFieldPlaceholder = "Задача Antigravity Engineer или управление..."
+	keyboard.InputFieldPlaceholder = "Задача для Кариты или команда…"
 	return keyboard
 }
 

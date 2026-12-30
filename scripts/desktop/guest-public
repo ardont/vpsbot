@@ -1,0 +1,23 @@
+#!/bin/bash
+# This recipe may expose only the dedicated guest gateway, never another handler.
+set -euo pipefail
+export PATH=/usr/bin:/bin
+origin=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
+test -n "$origin"
+test "$(systemctl is-active superbot)" = active
+curl --max-time 4 -fsS http://127.0.0.1:41487/ | grep -q 'Общий рабочий стол'
+tailscale serve status --json | python3 -c '
+import json,sys
+cfg=json.load(sys.stdin)
+key=sys.argv[1]+":8443"
+web=cfg.get("Web",{}).get(key,{})
+expected={"/":{"Proxy":"http://127.0.0.1:41487"}}
+if web.get("Handlers") != expected:
+    sys.exit("Unexpected guest endpoint")
+' "$origin"
+timeout 20 tailscale funnel --bg --https=8443 http://127.0.0.1:41487 </dev/null
+tailscale funnel status --json | python3 -c '
+import json,sys
+if not json.load(sys.stdin).get("AllowFunnel",{}).get(sys.argv[1]+":8443"):
+    sys.exit("Funnel authorization required")
+' "$origin"

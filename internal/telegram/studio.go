@@ -49,6 +49,7 @@ type studioTurn struct {
 }
 
 type studioSession struct {
+	invalid        bool
 	UserID         int64         `json:"user_id"`
 	Active         bool          `json:"active"`
 	Model          string        `json:"model"`
@@ -97,11 +98,13 @@ func (b *Bot) loadStudioSession(userID int64) *studioSession {
 	}
 	statePath := filepath.Join(b.studioUserDir(userID), "state.json")
 	if data, err := os.ReadFile(statePath); err == nil {
-		_ = json.Unmarshal(data, s)
+		if json.Unmarshal(data, s) != nil {
+			s = &studioSession{invalid: true}
+		}
+	} else if !os.IsNotExist(err) {
+		s.invalid = true
 	}
-	if s.UserID == 0 {
-		s.UserID = userID
-	}
+	s.UserID = userID
 	if s.Model != studioModelOpenAI && s.Model != studioModelGemini {
 		s.Model = studioModelOpenAI
 	}
@@ -110,7 +113,7 @@ func (b *Bot) loadStudioSession(userID int64) *studioSession {
 }
 
 func (b *Bot) saveStudioSession(s *studioSession) {
-	if s == nil {
+	if s == nil || s.invalid {
 		return
 	}
 	userDir := b.studioUserDir(s.UserID)
@@ -125,7 +128,7 @@ func (b *Bot) saveStudioSession(s *studioSession) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(filepath.Join(userDir, "state.json"), data, 0o600)
+	_ = saveToolState(filepath.Join(userDir, "state.json"), data)
 }
 
 func (b *Bot) getOpenAIKey() string {
@@ -159,11 +162,11 @@ func (b *Bot) getGroqKey() string {
 }
 
 func (b *Bot) studioCanUse(userID int64) bool {
-	return b.auth.IsAuthorized(userID) && !b.auth.IsLearner(userID) && !b.auth.IsJobseeker(userID)
+	return !b.auth.Paused(userID) && b.auth.IsAuthorized(userID) && !b.auth.IsLearner(userID) && !b.auth.IsJobseeker(userID)
 }
 
 func (b *Bot) isStudioActive(userID int64) bool {
-	if !b.studioCanUse(userID) {
+	if !b.auth.Allows(userID, "studio") {
 		return false
 	}
 	s := b.loadStudioSession(userID)
@@ -181,16 +184,47 @@ func (b *Bot) setStudioActive(userID int64, active bool) {
 }
 
 func (b *Bot) studioModelLabel(model string) string {
+	if model == ownerImageProvider {
+		return "ChatGPT · Codex"
+	}
 	if model == studioModelGemini {
 		return "Gemini (Nano Banana)"
 	}
-	return "ChatGPT (gpt-image-1)"
+	return "OpenAI (" + imageModel() + ")"
+}
+
+func (b *Bot) askGPTImage(chat, id int64) {
+	if !b.studioCanUse(id) || !b.toolAllowed(chat, id, "st_img") {
+		b.sendText(chat, closedText)
+		return
+	}
+	provider, _, err := b.pickStudioProvider(id, studioModelOpenAI)
+	if err != nil {
+		b.sendText(chat, err.Error())
+		return
+	}
+	b.promptUserInput(chat, id, "st_gpt", "🎨 <b>"+html.EscapeString(b.studioModelLabel(provider))+"</b>\nПришлите описание. Изображение появится здесь и в галерее Студии.")
 }
 
 func (b *Bot) showStudioHome(chatID, userID int64, editMsgID int) {
+	if !b.toolAllowed(chatID, userID, "st_home") {
+		b.sendText(chatID, closedText)
+		return
+	}
+	b.clearUserPending(userID)
 	s := b.loadStudioSession(userID)
+	if s.invalid {
+		b.sendText(chatID, "Не удалось открыть галерею. Прежние файлы сохранены.")
+		return
+	}
 	b.studioLock()
 	s.Active = true
+	if access := b.auth.ImageAccess(userID); access == "gemini" || access == "openai" {
+		s.Model = access
+	}
+	if b.ownerImages(userID) && s.Model == studioModelGemini && b.getGeminiKey() == "" {
+		s.Model = studioModelOpenAI
+	}
 	model := s.Model
 	assetCount := len(s.Assets)
 	selectedCount := 0
@@ -199,78 +233,44 @@ func (b *Bot) showStudioHome(chatID, userID int64, editMsgID int) {
 			selectedCount++
 		}
 	}
-	lastPrompt := s.LastPrompt
 	b.saveStudioSession(s)
 	b.studioUnlock()
-
-	openAIReady := b.getOpenAIKey() != ""
-	geminiReady := b.getGeminiKey() != ""
-	groqReady := b.getGroqKey() != ""
-
-	var sb strings.Builder
-	sb.WriteString("🎨 <b>Творческая студия: Картинки и PDF</b>\n\n")
-	sb.WriteString(fmt.Sprintf("• <b>Активная модель:</b> %s\n", html.EscapeString(b.studioModelLabel(model))))
-	sb.WriteString(fmt.Sprintf("• <b>Сохранённых картинок:</b> %d (в PDF: %d)\n", assetCount, selectedCount))
-	if lastPrompt != "" {
-		lp := lastPrompt
-		if len([]rune(lp)) > 110 {
-			lp = string([]rune(lp)[:107]) + "..."
+	access := b.auth.ImageAccess(userID)
+	provider, _, err := b.pickStudioProvider(userID, model)
+	title := fmt.Sprintf("<b>Студия</b>   ·   Галерея %d / 12   ·   Выбрано %d", assetCount, selectedCount)
+	rows := []buttons{}
+	if err == nil {
+		title += "\n" + html.EscapeString(b.studioModelLabel(provider))
+		if provider == ownerImageProvider {
+			rows = append(rows, row(btn("✦  Создать в ChatGPT", "st_gpt_image")))
+		} else {
+			rows = append(rows, row(btn("✦  Создать изображение", "st_ask_img")))
 		}
-		sb.WriteString(fmt.Sprintf("• <b>Последний запрос:</b> <i>%s</i>\n", html.EscapeString(lp)))
-	}
-	sb.WriteString("\n<b>Подключённые движки:</b>\n")
-	if openAIReady {
-		sb.WriteString("• ChatGPT (<code>gpt-image-1</code>): ✅ готов\n")
+	} else if access == "off" {
+		title += "\nГенерация закрыта · /models"
 	} else {
-		sb.WriteString("• ChatGPT (<code>gpt-image-1</code>): ⏳ ждёт ключ (<code>/setkey openai ...</code>)\n")
+		title += "\nМодель пока не подключена · /models"
 	}
-	if geminiReady {
-		sb.WriteString("• Gemini Image: ✅ готов\n")
-	}
-	if groqReady {
-		sb.WriteString("• PDF-вёрстка (WeasyPrint + ИИ): ✅ готова\n")
-	}
-
-	sb.WriteString("\n💬 <i>Вы сейчас в режиме Студии: просто напишите идею для обсуждения, отправьте фото для правок/PDF или используйте команды:</i>\n")
-	sb.WriteString("• <code>/img описание</code> — сразу создать картинку\n")
-	sb.WriteString("• <code>/pdf тема и структура</code> — собрать PDF с картинками\n")
-	sb.WriteString("• Ответьте реплаем на любую картинку — чтобы изменить её")
-
-	nextModel := "🔄 Модель → Gemini"
-	if model == studioModelGemini {
-		nextModel = "🔄 Модель → ChatGPT"
-	}
-
-	markup := tgbotapi.NewInlineKeyboardMarkup(
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🎨 Создать картинку", "st_ask_img"),
-			tgbotapi.NewInlineKeyboardButtonData("📄 Собрать PDF", "st_ask_pdf"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("✨ Придумать промпт", "st_ask_discuss"),
-			tgbotapi.NewInlineKeyboardButtonData(nextModel, "st_toggle_model"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("🖼 Галерея (%d)", assetCount), "st_gallery"),
-			tgbotapi.NewInlineKeyboardButtonData("🗑 Очистить сессию", "st_clear"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🚪 Выйти в обычный чат", "st_exit"),
-		),
-	)
-
-	if editMsgID > 0 {
-		edit := tgbotapi.NewEditMessageText(chatID, editMsgID, sb.String())
-		edit.ParseMode = "HTML"
-		edit.ReplyMarkup = &markup
-		if _, err := b.api.Send(edit); err == nil {
-			return
+	if b.auth.Allows(userID, "photos") {
+		title += "\n\nПришлите фото для правок или альбом для PDF. В галерее можно выбрать отдельные страницы."
+		if cloudEnabled() && b.auth.Allows(userID, "cloud") {
+			title += "\n☁️ Текст и PDF обрабатываются на общей машине."
 		}
 	}
-	msg := tgbotapi.NewMessage(chatID, sb.String())
-	msg.ParseMode = "HTML"
-	msg.ReplyMarkup = markup
-	_, _ = b.api.Send(msg)
+	rows = append(rows, row(btn(fmt.Sprintf("▧  Галерея   ·   %d", assetCount), "st_gallery")))
+	rows = append(rows, b.albumButtons(userID)...)
+	if b.getGroqKey() != "" {
+		ideas := row(btn("✨ Идеи", "st_ask_discuss"))
+		if b.auth.Allows(userID, "pdf") {
+			ideas = append(ideas, btn("PDF по теме", "st_ask_pdf"))
+		}
+		rows = append(rows, ideas)
+	}
+	if access == "both" && b.getGeminiKey() != "" && (b.getOpenAIKey() != "" || b.ownerImages(userID)) {
+		rows = append(rows, row(btn("Сменить модель", "st_toggle_model")))
+	}
+	rows = append(rows, row(btn("Очистить…", "st_clear"), btn("‹ В чат", "st_exit")))
+	b.card(chatID, editMsgID, title, rows...)
 }
 
 // runWithLiveTimer displays a live ticking Telegram status message while work runs.
@@ -363,8 +363,8 @@ func (b *Bot) handleStudioCallback(cb *tgbotapi.CallbackQuery, answerCb func(str
 	chatID := cb.Message.Chat.ID
 	msgID := cb.Message.MessageID
 
-	if !b.studioCanUse(userID) {
-		answerCb("🔒 Доступно авторизованным пользователям и администратору.", true)
+	if !b.toolAllowed(chatID, userID, data) {
+		answerCb(closedText, true)
 		return true
 	}
 
@@ -382,6 +382,10 @@ func (b *Bot) handleStudioCallback(cb *tgbotapi.CallbackQuery, answerCb func(str
 		return true
 
 	case data == "st_toggle_model":
+		if b.auth.ImageAccess(userID) != "both" {
+			answerCb("Смена модели закрыта. Проверьте /models.", true)
+			return true
+		}
 		s := b.loadStudioSession(userID)
 		b.studioLock()
 		if s.Model == studioModelOpenAI {
@@ -396,6 +400,9 @@ func (b *Bot) handleStudioCallback(cb *tgbotapi.CallbackQuery, answerCb func(str
 		b.showStudioHome(chatID, userID, msgID)
 		return true
 
+	case data == "st_gpt_image":
+		answerCb("", false)
+		b.askGPTImage(chatID, userID)
 	case data == "st_ask_img":
 		answerCb("", false)
 		b.promptUserInput(chatID, userID, "st_img", "🎨 <b>Опишите картинку, которую нужно сгенерировать:</b>\n\n<i>Например: зимняя Казань на закате, парень на электросамокате на фоне мечети Кул-Шариф</i>")
@@ -445,7 +452,15 @@ func (b *Bot) handleStudioCallback(cb *tgbotapi.CallbackQuery, answerCb func(str
 		b.showStudioGallery(chatID, userID, msgID)
 		return true
 
+	case data == "st_ocr" || data == "st_album_pdf":
+		answerCb("", false)
+		b.albumResult(userID, data)
+		return true
 	case data == "st_clear":
+		answerCb("", false)
+		b.card(chatID, msgID, "<b>Очистить Студию?</b>\nФото и обсуждение этой сессии будут удалены.", row(btn("Да, очистить", "st_confirm_clear"), btn("Оставить", "st_home")))
+		return true
+	case data == "st_confirm_clear":
 		s := b.loadStudioSession(userID)
 		b.studioLock()
 		s.Assets = nil
@@ -455,9 +470,9 @@ func (b *Bot) handleStudioCallback(cb *tgbotapi.CallbackQuery, answerCb func(str
 		s.ProposedPDF = ""
 		s.LastPDFRel = ""
 		b.saveStudioSession(s)
-		b.studioUnlock()
 		_ = os.RemoveAll(filepath.Join(b.studioUserDir(userID), "assets"))
 		_ = os.MkdirAll(filepath.Join(b.studioUserDir(userID), "assets"), 0o755)
+		b.studioUnlock()
 		answerCb("Сессия очищена", false)
 		b.showStudioHome(chatID, userID, msgID)
 		return true
@@ -529,7 +544,7 @@ func (b *Bot) handleStudioCallback(cb *tgbotapi.CallbackQuery, answerCb func(str
 		}
 		b.saveStudioSession(s)
 		b.studioUnlock()
-		answerCb("Обновлён выбор для PDF", false)
+		answerCb("Подборка обновлена", false)
 		b.showStudioGallery(chatID, userID, msgID)
 		return true
 	}
@@ -572,55 +587,36 @@ func (b *Bot) showStudioGallery(chatID, userID int64, editMsgID int) {
 	assets := append([]studioAsset(nil), s.Assets...)
 	b.studioUnlock()
 
-	if len(assets) == 0 {
-		b.sendText(chatID, "🖼 <b>Галерея пуста.</b>\nСоздайте картинку командой <code>/img ...</code> или отправьте своё фото в режиме Студии.")
-		return
-	}
-
-	var sb strings.Builder
-	sb.WriteString("🖼 <b>Картинки в текущей сессии</b>\nНажмите на картинку, чтобы включить/исключить её из PDF:\n\n")
-	var rows [][]tgbotapi.InlineKeyboardButton
-	for _, a := range assets {
-		mark := "⬜"
+	rows := []buttons{}
+	selected := 0
+	for i, a := range assets {
 		if a.SelectedForPDF {
-			mark = "✅"
+			selected++
 		}
-		desc := a.Prompt
-		if desc == "" {
-			desc = filepath.Base(a.RelPath)
+		desc := strings.Join(strings.Fields(a.Prompt), " ")
+		if len([]rune(desc)) > 30 {
+			desc = string([]rune(desc)[:29]) + "…"
 		}
-		if len([]rune(desc)) > 36 {
-			desc = string([]rune(desc)[:33]) + "..."
-		}
-		sb.WriteString(fmt.Sprintf("%s <b>%s</b> — <i>%s</i>\n", mark, html.EscapeString(a.ID), html.EscapeString(desc)))
-		rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("%s %s: %s", mark, a.ID, desc), "st_pdf_tog:"+a.ID),
-		))
+		rows = append(rows, row(btn(fmt.Sprintf("%s%d  ·  %s", mark(a.SelectedForPDF), i+1, desc), "st_pdf_tog:"+a.ID)))
 	}
-	rows = append(rows, tgbotapi.NewInlineKeyboardRow(
-		tgbotapi.NewInlineKeyboardButtonData("📄 Собрать PDF", "st_make_pdf"),
-		tgbotapi.NewInlineKeyboardButtonData("🔙 В Студию", "st_home"),
-	))
-	markup := tgbotapi.NewInlineKeyboardMarkup(rows...)
-
-	if editMsgID > 0 {
-		edit := tgbotapi.NewEditMessageText(chatID, editMsgID, sb.String())
-		edit.ParseMode = "HTML"
-		edit.ReplyMarkup = &markup
-		if _, err := b.api.Send(edit); err == nil {
-			return
-		}
+	title := fmt.Sprintf("<b>Галерея</b>   ·   Выбрано %d из %d\nНажмите на строку, чтобы изменить подборку.", selected, len(assets))
+	if len(assets) == 0 {
+		title = "<b>Галерея пуста</b>\nПришлите фото в Студию."
 	}
-	msg := tgbotapi.NewMessage(chatID, sb.String())
-	msg.ParseMode = "HTML"
-	msg.ReplyMarkup = markup
-	_, _ = b.api.Send(msg)
+	if selected > 0 {
+		rows = append(rows, b.albumButtons(userID)...)
+	}
+	rows = append(rows, row(btn("‹ В Студию", "st_home")))
+	b.card(chatID, editMsgID, title, rows...)
 }
 
 func (b *Bot) processStudioPendingInput(msg *IncomingMessage, kind, text string) bool {
 	chatID := msg.Chat.ID
 	userID := msg.From.ID
 	switch {
+	case kind == "st_gpt":
+		b.runStudioImageGenerate(chatID, userID, text, studioModelOpenAI, msg.MessageID)
+		return true
 	case kind == "st_img":
 		b.runStudioImageGenerate(chatID, userID, text, "", msg.MessageID)
 		return true
@@ -639,7 +635,7 @@ func (b *Bot) processStudioPendingInput(msg *IncomingMessage, kind, text string)
 func (b *Bot) handleStudioTextMessage(msg *IncomingMessage, text string) bool {
 	userID := msg.From.ID
 	chatID := msg.Chat.ID
-	if !b.studioCanUse(userID) {
+	if !b.auth.Allows(userID, "studio") {
 		return false
 	}
 
@@ -661,7 +657,16 @@ func (b *Bot) handleStudioTextMessage(msg *IncomingMessage, text string) bool {
 }
 
 func (b *Bot) saveStudioPhotoAssets(chatID, userID int64, items []photoBatchItem, replyToID int) {
+	if !b.toolAllowed(chatID, userID, "st_home") || !b.auth.Allows(userID, "photos") {
+		b.sendText(chatID, closedText)
+		return
+	}
+
 	s := b.loadStudioSession(userID)
+	if s.invalid {
+		b.sendText(chatID, "Не удалось открыть галерею. Прежние файлы сохранены.")
+		return
+	}
 	b.studioLock()
 	s.Active = true
 	userDir := b.studioUserDir(userID)
@@ -707,20 +712,13 @@ func (b *Bot) saveStudioPhotoAssets(chatID, userID int64, items []photoBatchItem
 		return
 	}
 	last := added[len(added)-1]
-	txt := fmt.Sprintf(
-		"📸 <b>Добавлено в Студию (%d шт.)</b>\nПоследняя: <code>%s</code> (%s)\n\nМожете ответить реплаем на фото, отредактировать через ИИ или сразу собрать PDF:",
-		len(added), html.EscapeString(last.ID), html.EscapeString(last.Prompt),
-	)
-	markup := tgbotapi.NewInlineKeyboardMarkup(
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("✏️ Изменить "+last.ID, "st_edit:"+last.ID),
-			tgbotapi.NewInlineKeyboardButtonData("📄 Собрать PDF", "st_make_pdf"),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🖼 Галерея", "st_gallery"),
-			tgbotapi.NewInlineKeyboardButtonData("🏠 Студия", "st_home"),
-		),
-	)
+	txt := fmt.Sprintf("<b>Добавлено фото  ·  %d</b>\nНовые фото уже выбраны. Проверьте подборку перед сборкой.", len(added))
+	rows := b.albumButtons(userID)
+	if _, _, err := b.pickStudioProvider(userID, studioModelOpenAI); b.auth.Allows(userID, "edit") && (err == nil || (b.getGeminiKey() != "" && (b.auth.ImageAccess(userID) == "both" || b.auth.ImageAccess(userID) == "gemini"))) {
+		rows = append(rows, row(btn("✎ Изменить фото", "st_edit:"+last.ID)))
+	}
+	rows = append(rows, row(btn("Галерея", "st_gallery"), btn("‹ В Студию", "st_home")))
+	markup := tgbotapi.NewInlineKeyboardMarkup(rows...)
 	out := tgbotapi.NewMessage(chatID, txt)
 	out.ParseMode = "HTML"
 	out.ReplyMarkup = markup
@@ -731,29 +729,40 @@ func (b *Bot) saveStudioPhotoAssets(chatID, userID int64, items []photoBatchItem
 	_, _ = b.api.Send(out)
 }
 
-func (b *Bot) pickStudioProvider(preferred string) (string, string, error) {
-	openAIKey := b.getOpenAIKey()
-	geminiKey := b.getGeminiKey()
-
-	if preferred == studioModelGemini {
-		if geminiKey != "" {
-			return studioModelGemini, geminiKey, nil
+func (b *Bot) pickStudioProvider(id int64, preferred string) (string, string, error) {
+	access := b.auth.ImageAccess(id)
+	if access != "both" && access != preferred {
+		return "", "", fmt.Errorf("эта модель закрыта. Проверьте /models или обратитесь к владельцу")
+	}
+	switch preferred {
+	case studioModelOpenAI:
+		if b.ownerImages(id) {
+			return ownerImageProvider, "", nil
 		}
-		if openAIKey != "" {
-			return studioModelOpenAI, openAIKey, nil
+		if k := b.getOpenAIKey(); k != "" {
+			return preferred, k, nil
 		}
-	} else {
-		if openAIKey != "" {
-			return studioModelOpenAI, openAIKey, nil
-		}
-		if geminiKey != "" {
-			return studioModelGemini, geminiKey, nil
+	case studioModelGemini:
+		if k := b.getGeminiKey(); k != "" {
+			return preferred, k, nil
 		}
 	}
-	return "", "", fmt.Errorf("ключ генерации изображений (OpenAI / Gemini) ещё не добавлен администратором (/setkey openai sk-...)")
+	return "", "", fmt.Errorf("владелец ещё не подключил API этой модели")
+}
+
+func imageModel() string {
+	if name := strings.TrimSpace(os.Getenv("OPENAI_IMAGE_MODEL")); name != "" {
+		return name
+	}
+	return "gpt-image-2.5-flare"
 }
 
 func (b *Bot) runStudioImageGenerate(chatID, userID int64, prompt, modelOverride string, replyToMsgID int) {
+	if !b.toolAllowed(chatID, userID, "st_img") {
+		b.sendText(chatID, closedText)
+		return
+	}
+
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		b.sendText(chatID, "⚠️ Укажите описание картинки, например: <code>/img человек на электросамокате зимой в Казани</code>")
@@ -768,9 +777,12 @@ func (b *Bot) runStudioImageGenerate(chatID, userID int64, prompt, modelOverride
 	}
 	b.studioUnlock()
 
-	provider, apiKey, err := b.pickStudioProvider(prefModel)
+	if access := b.auth.ImageAccess(userID); modelOverride == "" && (access == "gemini" || access == "openai") {
+		prefModel = access
+	}
+	provider, apiKey, err := b.pickStudioProvider(userID, prefModel)
 	if err != nil {
-		b.sendText(chatID, "🔑 <b>Генерация картинок скоро будет готова:</b> "+html.EscapeString(err.Error())+"\n\n<i>Пока вы можете загружать свои фото в Студию и собирать с ними PDF!</i>")
+		b.sendText(chatID, "🔑 <b>Генерация недоступна:</b> "+html.EscapeString(err.Error())+"\n\n<i>Пока вы можете загружать свои фото в Студию и собирать с ними PDF!</i>")
 		return
 	}
 
@@ -779,6 +791,11 @@ func (b *Bot) runStudioImageGenerate(chatID, userID int64, prompt, modelOverride
 	var genErr error
 
 	b.runWithLiveTimer(chatID, replyToMsgID, fmt.Sprintf("🎨 Создаю картинку (%s)...", b.studioModelLabel(provider)), func(updateLabel func(string)) {
+		if provider == ownerImageProvider {
+			usedModel = "ChatGPT"
+			imgBytes, genErr = b.ownerImage(userID, chatID, prompt, "")
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 		if provider == studioModelGemini {
@@ -794,10 +811,17 @@ func (b *Bot) runStudioImageGenerate(chatID, userID int64, prompt, modelOverride
 		return
 	}
 
-	b.saveAndSendStudioImage(chatID, userID, imgBytes, prompt, provider, usedModel, replyToMsgID, false)
+	if b.toolAllowed(chatID, userID, "st_img") && b.auth.ImageAccess(userID) != "off" {
+		b.saveAndSendStudioImage(chatID, userID, imgBytes, prompt, provider, usedModel, replyToMsgID, false)
+	}
 }
 
 func (b *Bot) runStudioImageEdit(chatID, userID int64, assetID, editInstruction string, replyToMsgID int) {
+	if !b.toolAllowed(chatID, userID, "st_edit") {
+		b.sendText(chatID, closedText)
+		return
+	}
+
 	asset := b.findStudioAsset(userID, assetID)
 	if asset == nil {
 		b.sendText(chatID, "⚠️ Исходная картинка не найдена в вашей Студии.")
@@ -814,9 +838,12 @@ func (b *Bot) runStudioImageEdit(chatID, userID int64, assetID, editInstruction 
 	prefModel := s.Model
 	b.studioUnlock()
 
-	provider, apiKey, err := b.pickStudioProvider(prefModel)
+	if access := b.auth.ImageAccess(userID); access == "gemini" || access == "openai" {
+		prefModel = access
+	}
+	provider, apiKey, err := b.pickStudioProvider(userID, prefModel)
 	if err != nil {
-		b.sendText(chatID, "🔑 <b>Редактирование картинок требует API-ключ:</b> "+html.EscapeString(err.Error()))
+		b.sendText(chatID, "🔑 <b>Редактирование недоступно:</b> "+html.EscapeString(err.Error()))
 		return
 	}
 
@@ -830,6 +857,11 @@ func (b *Bot) runStudioImageEdit(chatID, userID int64, assetID, editInstruction 
 	var editErr error
 
 	b.runWithLiveTimer(chatID, replyToMsgID, fmt.Sprintf("✏️ Редактирую картинку %s (%s)...", asset.ID, b.studioModelLabel(provider)), func(updateLabel func(string)) {
+		if provider == ownerImageProvider {
+			usedModel = "ChatGPT"
+			imgBytes, editErr = b.ownerImage(userID, chatID, editInstruction, fullSrc)
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 		if provider == studioModelGemini {
@@ -850,6 +882,10 @@ func (b *Bot) runStudioImageEdit(chatID, userID int64, assetID, editInstruction 
 
 func (b *Bot) saveAndSendStudioImage(chatID, userID int64, imgBytes []byte, prompt, provider, usedModel string, replyToMsgID int, isEdit bool) {
 	s := b.loadStudioSession(userID)
+	if s.invalid {
+		b.sendText(chatID, "Не удалось открыть галерею. Прежние файлы сохранены.")
+		return
+	}
 	b.studioLock()
 	s.Active = true
 	s.LastPrompt = prompt
@@ -892,21 +928,20 @@ func (b *Bot) saveAndSendStudioImage(chatID, userID int64, imgBytes []byte, prom
 	caption := fmt.Sprintf("%s [<code>%s</code> • %s]\n<i>%s</i>\n\n💡 <i>Ответьте реплаем на это фото, чтобы поменять детали.</i>",
 		prefix, html.EscapeString(id), html.EscapeString(usedModel), html.EscapeString(shortPrompt))
 
-	markup := tgbotapi.NewInlineKeyboardMarkup(
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("✏️ Изменить", "st_edit:"+id),
-			tgbotapi.NewInlineKeyboardButtonData("🔄 Повторить", "st_regen:"+id),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("📄 Сделать PDF", "st_make_pdf"),
-			tgbotapi.NewInlineKeyboardButtonData("📎 Без сжатия", "st_raw:"+id),
-		),
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🔀 Другая модель", "st_alt:"+id),
-			tgbotapi.NewInlineKeyboardButtonData("🏠 Студия", "st_home"),
-		),
-	)
-
+	actions := row(btn("↻ Ещё вариант", "st_regen:"+id))
+	if b.auth.Allows(userID, "edit") {
+		actions = append(actions, btn("✎ Изменить", "st_edit:"+id))
+	}
+	files := row(btn("Оригинал", "st_raw:"+id))
+	if b.auth.Allows(userID, "pdf") && b.auth.Allows(userID, "photos") {
+		files = append(files, btn("Фото → PDF", "st_gallery"))
+	}
+	rows := []buttons{actions, files}
+	if b.auth.ImageAccess(userID) == "both" && b.getGeminiKey() != "" && (b.getOpenAIKey() != "" || b.ownerImages(userID)) {
+		rows = append(rows, row(btn("Другая модель", "st_alt:"+id)))
+	}
+	rows = append(rows, row(btn("‹ В Студию", "st_home")))
+	markup := tgbotapi.NewInlineKeyboardMarkup(rows...)
 	photo := tgbotapi.NewPhoto(chatID, tgbotapi.FilePath(fullPath))
 	photo.Caption = caption
 	photo.ParseMode = "HTML"
@@ -1046,6 +1081,11 @@ func (b *Bot) runStudioDiscussion(chatID, userID int64, userMsg string, replyToM
 }
 
 func (b *Bot) runStudioPDF(chatID, userID int64, topic string, replyToMsgID int) {
+	if !b.toolAllowed(chatID, userID, "st_pdf") {
+		b.sendText(chatID, closedText)
+		return
+	}
+
 	groqKey := b.getGroqKey()
 	if groqKey == "" {
 		b.sendText(chatID, "⚠️ Для генерации PDF требуется GROQ_API_KEY.")
@@ -1063,9 +1103,7 @@ func (b *Bot) runStudioPDF(chatID, userID int64, topic string, replyToMsgID int)
 			selected = append(selected, a)
 		}
 	}
-	if len(selected) == 0 && len(s.Assets) > 0 {
-		selected = append(selected, s.Assets[len(s.Assets)-1])
-	}
+
 	hist := append([]studioTurn(nil), s.Discussion...)
 	b.studioUnlock()
 
@@ -1252,116 +1290,26 @@ func sanitizeStudioHTML(raw string, allowedAssets map[string]bool) string {
 }
 
 func callGroqChat(ctx context.Context, groqKey, model string, msgs []map[string]string, maxTokens int, temp float64) (string, error) {
-	payload, _ := json.Marshal(map[string]any{
-		"model":            model,
-		"messages":         msgs,
-		"max_tokens":       maxTokens,
-		"temperature":      temp,
-		"reasoning_effort": "low",
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, groqChatURL, bytes.NewReader(payload))
-	if err != nil {
-		return "", err
+	candidates := []groqCandidate{
+		{Model: model, UseSearch: false},
+		{Model: "openai/gpt-oss-20b", UseSearch: false},
+		{Model: "qwen/qwen3.8-27b", UseSearch: false},
 	}
-	req.Header.Set("Authorization", "Bearer "+groqKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "SuperBot-Studio/1.0")
-
-	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
-	}
-	var out struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(bodyBytes, &out); err != nil || len(out.Choices) == 0 {
-		return "", fmt.Errorf("некорректный ответ модели")
-	}
-	txt := strings.TrimSpace(thinkTagRe.ReplaceAllString(out.Choices[0].Message.Content, ""))
-	if txt == "" {
-		return "", fmt.Errorf("пустой ответ от модели")
-	}
-	return txt, nil
+	return callGroqWithFallback(ctx, groqKey, candidates, msgs, maxTokens, temp)
 }
 
 func generateImageOpenAI(ctx context.Context, apiKey, prompt string) ([]byte, string, error) {
-	tryModel := func(model string, withRespFormat bool) ([]byte, int, string, error) {
-		reqBody := map[string]any{
-			"model":  model,
-			"prompt": prompt,
-			"n":      1,
-			"size":   "1024x1024",
-		}
-		if model == "gpt-image-1" {
-			reqBody["quality"] = "medium"
-		} else if withRespFormat {
-			reqBody["response_format"] = "b64_json"
-		}
-		raw, _ := json.Marshal(reqBody)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(openAIBaseURL, "/")+"/images/generations", bytes.NewReader(raw))
-		if err != nil {
-			return nil, 0, "", err
-		}
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := (&http.Client{Timeout: 85 * time.Second}).Do(req)
-		if err != nil {
-			return nil, 0, "", err
-		}
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
-		if resp.StatusCode != http.StatusOK {
-			return nil, resp.StatusCode, string(b), fmt.Errorf("OpenAI %s HTTP %d: %s", model, resp.StatusCode, strings.TrimSpace(string(b)))
-		}
-		var parsed struct {
-			Data []struct {
-				B64JSON string `json:"b64_json"`
-				URL     string `json:"url"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(b, &parsed); err != nil || len(parsed.Data) == 0 {
-			return nil, resp.StatusCode, string(b), fmt.Errorf("некорректный ответ OpenAI Images")
-		}
-		if parsed.Data[0].B64JSON != "" {
-			dec, err := base64.StdEncoding.DecodeString(parsed.Data[0].B64JSON)
-			return dec, resp.StatusCode, "", err
-		}
-		if parsed.Data[0].URL != "" {
-			dlReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, parsed.Data[0].URL, nil)
-			dlResp, err := (&http.Client{Timeout: 45 * time.Second}).Do(dlReq)
-			if err != nil {
-				return nil, resp.StatusCode, "", err
-			}
-			defer dlResp.Body.Close()
-			dec, err := io.ReadAll(io.LimitReader(dlResp.Body, 25<<20))
-			return dec, resp.StatusCode, "", err
-		}
-		return nil, resp.StatusCode, "", fmt.Errorf("OpenAI не вернул данные изображения")
+	model := imageModel()
+	body, err := json.Marshal(map[string]any{"model": model, "prompt": prompt, "n": 1, "size": "1024x1024", "quality": "medium"})
+	if err != nil {
+		return nil, "", err
 	}
-
-	img, code, rawErr, err := tryModel("gpt-image-1", false)
-	if err == nil {
-		return img, "gpt-image-1", nil
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(openAIBaseURL, "/")+"/images/generations", bytes.NewReader(body))
+	if err != nil {
+		return nil, "", err
 	}
-	low := strings.ToLower(rawErr)
-	if code == 400 || code == 403 || code == 404 || strings.Contains(low, "verified") || strings.Contains(low, "model") {
-		img2, _, _, err2 := tryModel("dall-e-3", true)
-		if err2 == nil {
-			return img2, "dall-e-3", nil
-		}
-		return nil, "", fmt.Errorf("%v | fallback dall-e-3: %v", err, err2)
-	}
-	return nil, "", err
+	req.Header.Set("Content-Type", "application/json")
+	return requestOpenAIImage(req, apiKey, model)
 }
 
 func editImageOpenAI(ctx context.Context, apiKey, srcPath, prompt string) ([]byte, string, error) {
@@ -1371,7 +1319,8 @@ func editImageOpenAI(ctx context.Context, apiKey, srcPath, prompt string) ([]byt
 	}
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
-	_ = mw.WriteField("model", "gpt-image-1")
+	model := imageModel()
+	_ = mw.WriteField("model", model)
 	_ = mw.WriteField("prompt", prompt)
 	_ = mw.WriteField("size", "1024x1024")
 	fw, err := mw.CreateFormFile("image", filepath.Base(srcPath))
@@ -1387,42 +1336,29 @@ func editImageOpenAI(ctx context.Context, apiKey, srcPath, prompt string) ([]byt
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
+	return requestOpenAIImage(req, apiKey, model)
+}
 
+func requestOpenAIImage(req *http.Request, apiKey, model string) ([]byte, string, error) {
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 	resp, err := (&http.Client{Timeout: 85 * time.Second}).Do(req)
 	if err != nil {
 		return nil, "", err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("OpenAI edit HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return nil, "", fmt.Errorf("OpenAI Images HTTP %d", resp.StatusCode)
 	}
-	var parsed struct {
+	var v struct {
 		Data []struct {
-			B64JSON string `json:"b64_json"`
-			URL     string `json:"url"`
+			Image []byte `json:"b64_json"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(b, &parsed); err != nil || len(parsed.Data) == 0 {
-		return nil, "", fmt.Errorf("некорректный ответ OpenAI edit")
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 25<<20)).Decode(&v); err != nil || len(v.Data) == 0 || len(v.Data[0].Image) == 0 {
+		return nil, "", fmt.Errorf("OpenAI не вернул изображение")
 	}
-	if parsed.Data[0].B64JSON != "" {
-		dec, err := base64.StdEncoding.DecodeString(parsed.Data[0].B64JSON)
-		return dec, "gpt-image-1 (edit)", err
-	}
-	if parsed.Data[0].URL != "" {
-		dlReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, parsed.Data[0].URL, nil)
-		dlResp, err := (&http.Client{Timeout: 45 * time.Second}).Do(dlReq)
-		if err != nil {
-			return nil, "", err
-		}
-		defer dlResp.Body.Close()
-		dec, err := io.ReadAll(io.LimitReader(dlResp.Body, 25<<20))
-		return dec, "gpt-image-1 (edit)", err
-	}
-	return nil, "", fmt.Errorf("OpenAI edit не вернул изображение")
+	return v.Data[0].Image, model, nil
 }
 
 func generateOrEditImageGemini(ctx context.Context, apiKey, prompt, refImagePath string) ([]byte, error) {
@@ -1449,11 +1385,12 @@ func generateOrEditImageGemini(ctx context.Context, apiKey, prompt, refImagePath
 			"responseModalities": []string{"TEXT", "IMAGE"},
 		},
 	})
-	url := fmt.Sprintf("%s/models/gemini-2.5-flash-image:generateContent?key=%s", strings.TrimRight(geminiBaseURL, "/"), apiKey)
+	url := fmt.Sprintf("%s/models/gemini-2.5-flash-image:generateContent", strings.TrimRight(geminiBaseURL, "/"))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("x-goog-api-key", apiKey)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Timeout: 85 * time.Second}).Do(req)
 	if err != nil {
@@ -1462,7 +1399,7 @@ func generateOrEditImageGemini(ctx context.Context, apiKey, prompt, refImagePath
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Gemini Image HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return nil, fmt.Errorf("Gemini Image HTTP %d", resp.StatusCode)
 	}
 	var parsed struct {
 		Candidates []struct {

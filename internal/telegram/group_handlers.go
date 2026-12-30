@@ -199,7 +199,7 @@ func (b *Bot) showUserSetupCard(chatID int64, targetUserID int64) {
 	markup := tgbotapi.NewInlineKeyboardMarkup(
 		[]tgbotapi.InlineKeyboardButton{btnUser, btnLearner},
 		[]tgbotapi.InlineKeyboardButton{btnJob, btnAdmin},
-		[]tgbotapi.InlineKeyboardButton{btnRemove},
+		[]tgbotapi.InlineKeyboardButton{btnRemove}, row(btn("‹ Права и модели", fmt.Sprintf("k:user:%d", u.ID))),
 	)
 
 	msg := tgbotapi.NewMessage(chatID, text)
@@ -278,6 +278,9 @@ func (b *Bot) startReminderWorker(ctx context.Context) {
 			nowMSK := time.Now().In(mskLoc)
 			due := b.groups.GetDueReminders(nowMSK)
 			for _, d := range due {
+				if d.ChatID > 0 && b.auth.Paused(d.ChatID) {
+					continue
+				}
 				msgText := fmt.Sprintf(
 					"⏰ <b>Напоминание:</b>\n\n📌 %s",
 					html.EscapeString(d.Text),
@@ -297,40 +300,6 @@ func (b *Bot) handleGroupAndUserCallbacks(cb *tgbotapi.CallbackQuery) bool {
 	// Only admin can configure roles and groups
 	if callerID != adminID && !b.auth.IsAdmin(callerID) {
 		return false
-	}
-
-	// 1. Role Assignment: adm_role_{userID}_{role}
-	if strings.HasPrefix(data, "adm_role_") {
-		parts := strings.Split(data, "_")
-		if len(parts) >= 4 {
-			targetID, _ := strconv.ParseInt(parts[2], 10, 64)
-			roleStr := parts[3]
-
-			if roleStr == "block" {
-				_ = b.auth.RemoveUser(targetID)
-				b.sendText(cb.Message.Chat.ID, fmt.Sprintf("🚫 Доступ для пользователя <code>%d</code> отклонён/отозван.", targetID))
-				b.sendText(targetID, "❌ Ваш доступ к SuperBot отклонён администратором.")
-			} else {
-				role := auth.Role(roleStr)
-				_ = b.auth.AddUser(targetID, "", role)
-				roleBadge := "👤 Обычный (AI-диалог)"
-				welcomeMsg := "🎉 <b>Доступ предоставлен!</b>\nАдминистратор одобрил ваш доступ к SuperBot. Теперь вы можете общаться с ИИ и пользоваться возможностями сервера."
-				if role == auth.RoleJobseeker {
-					roleBadge = "💼 Соискатель (Job Radar)"
-					welcomeMsg = "🎉 <b>Доступ предоставлен!</b>\nВам открыт доступ к модулю Job Radar."
-				} else if role == auth.RoleLearner {
-					roleBadge = "🎓 Ученик (Learning Hub)"
-					welcomeMsg = "🎓 <b>Доступ предоставлен!</b>\nВам открыт учебный режим DS Learning Hub с помощником Hydrogen."
-				} else if role == auth.RoleAdmin {
-					roleBadge = "👑 Администратор"
-					welcomeMsg = "👑 <b>Вам предоставлен полный административный доступ к серверу.</b>"
-				}
-
-				b.sendText(cb.Message.Chat.ID, fmt.Sprintf("✅ Пользователю <code>%d</code> успешно назначена роль: <b>%s</b>", targetID, roleBadge))
-				b.sendText(targetID, welcomeMsg)
-			}
-			return true
-		}
 	}
 
 	// 2. Group Mode: grp_setmode_{chatID}_{mode}

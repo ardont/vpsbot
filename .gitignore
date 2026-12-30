@@ -27,3 +27,13 @@ Thumbs.db
 *.test
 *.out
 
+
+# Runtime state and local deployment material
+groups.json
+projects.json
+web_monitors.json
+studio/
+*.key
+*.pem
+*.tar.gz
+graphify-out/

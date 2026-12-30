@@ -1,0 +1,700 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Карита · Рабочий стол</title>
+<link rel="modulepreload" href="/core/rfb.js">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;font:16px/1.55 system-ui,sans-serif;--mint:#83efd0}
+body{margin:0;color:#f5fbff;background:radial-gradient(ellipse at 50% 30%,#152e40,transparent 65%),#09121e;display:flex;flex-direction:column;height:100vh;height:100dvh}
+header{display:flex;gap:14px;align-items:center;padding:14px 4vw;border-bottom:1px solid #ffffff15;background:#09121ed4}
+header strong{font-size:19px;letter-spacing:-.03em}
+header svg{width:30px}
+#state{margin-left:auto;font-size:14px;color:#acc3d6}
+#clock{font-variant-numeric:tabular-nums;color:var(--mint)}
+#network{display:inline-flex;align-items:center;gap:7px;color:var(--mint);background:#143534;border:1px solid #265451;padding:4px 10px;border-radius:20px;font-size:13px;font-weight:600}
+#network svg{width:14px}
+@media(max-width:750px){header.live #network{display:none}}
+main{margin:auto;padding:2rem 1.25rem 3.5rem;width:min(100%,32rem);text-align:center}
+.scene{width:min(100%,300px);display:block;margin:auto}
+h1{font-size:clamp(23px,5.6vw,35px);letter-spacing:-.04em;margin:.9rem 0 .65rem;line-height:1.2}
+p{color:#c3d3e2;margin:0 auto 1.4rem;max-width:24rem}
+code{color:var(--mint);font-size:1em}
+.note{display:flex;justify-content:center;align-items:center;gap:12px;color:#a8bed2;font-size:13px}
+.note span{opacity:.5}
+button{color:#092820;background:var(--mint);border:0;border-radius:12px;padding:13px 22px;cursor:pointer;font:600 16px system-ui}
+button:hover{filter:brightness(1.09)}
+button:focus-visible{outline:3px solid white;outline-offset:4px}
+#join{margin:0 0 1.5rem;width:min(100%,22rem)}
+#exit{background:#ffdfdb;color:#631c19;font-size:14px;padding:8px 13px}
+#desk{flex:1;min-height:0;background:#03070c}
+#verify{display:block;color:var(--mint);font-size:clamp(34px,8vw,48px);font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:.18em;margin:12px auto}
+#telegram{display:inline-block;margin:1rem 0;color:var(--mint)}
+#clip,#images,#quality,#internet{background:#20364a;color:#def5ff;border:1px solid #ffffff24;padding:8px 12px;font:600 14px system-ui;border-radius:10px;text-decoration:none}
+dialog{color:#f5fbff;background:#122536;border:1px solid #395568;border-radius:18px;padding:20px;width:min(94vw,510px);max-height:92dvh;overflow:auto}
+dialog::backdrop{background:#030912aa}
+#web{width:min(94vw,560px)}
+#web h2{margin:0 0 6px;font-size:21px}
+#web p{margin:6px 0 12px;max-width:none;font-size:14px}
+#web input{display:block;width:100%;padding:12px;color:white;background:#081624;border:1px solid #577287;border-radius:10px;font:16px system-ui}
+#web input:focus{outline:2px solid var(--mint);outline-offset:1px}
+#web button,#webGo{padding:10px 14px;font:600 14px system-ui;border-radius:10px}
+#web a{color:var(--mint);overflow-wrap:anywhere}
+#web #webGo,#webClose{color:#eff8ff;background:#284156;text-decoration:none}
+#web #askWeb[hidden]+#webGo{color:#092820;background:var(--mint)}
+#web #webGo:not([href]){color:#ffcca7}
+#webClose{float:right;margin-left:10px}
+#web nav{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0;font-size:14px;align-items:center}
+#web small{color:#aac6d7;display:block;font-size:13px}
+#webAnswer:not(:empty){border-top:1px solid #ffffff2e;padding-top:12px;margin:14px 0 4px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px;user-select:text}
+#web button:disabled{opacity:.6;cursor:progress}
+#webHint{padding-top:10px}
+#transfer textarea{border:1px solid #577287;border-radius:10px;background:#081624;color:white;width:100%;margin:12px auto;padding:10px;font:16px system-ui}
+#transfer button{font-size:14px;padding:10px;margin-bottom:6px}
+#transfer .secondary{background:#284156;color:#eff8ff}
+#transfer #cliptitle{display:block;font-size:21px;letter-spacing:-.02em;margin-bottom:12px}
+#transfer #back{float:right;padding:8px 12px}
+#transfer p{max-width:none}
+#transfer button{border-radius:9px}
+#transfer textarea{display:block}
+#transfer small{margin:2px 0 6px}
+#transfer{width:min(94vw,540px)}
+#transfer summary{cursor:pointer;font-weight:650}
+#transfer #fileStatus:not(:empty),#fileHelp{margin:12px 0;background:#0b1c2b;border-radius:10px;padding:10px 12px}
+#transfer #fileStatus[data-error]{color:#ffbda8}
+#filePane,#fileHelp{margin:12px 0 14px;padding-bottom:14px;border-bottom:1px solid #ffffff20;clear:both}
+#filePane small,#fileStatus,#fileHelp{display:block;color:#b5ccdc;font-size:13px;overflow-wrap:anywhere}
+#filePane .strip{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+#filePane .strip small{margin:0}
+#transfer #choose{width:100%;margin:12px 0 4px;padding:16px 8px;border:1px dashed #70d7ba;color:var(--mint);background:#123a3c}
+#transfer #choose span{display:block;font:400 13px system-ui;color:#c1dfdf;margin-top:5px}
+#transfer #choose:hover,#transfer #choose.drag{background:#1b5150}
+#transfer .link{color:var(--mint);background:none;padding:4px 0;font-weight:500;font-size:13px;margin:0;text-align:left}
+#transfer .link:hover{text-decoration:underline}
+#filePane #folder{font-size:13px;overflow-wrap:anywhere;color:#b5ccdc;margin:0 0 6px}
+#filePane .from{margin:10px 0 2px;display:flex;gap:8px;flex-wrap:wrap}
+#filePane .from button{flex:auto;margin:0}
+#downloads{max-height:140px;overflow:auto}
+.download,#fileHelp a{display:block;color:var(--mint);overflow-wrap:anywhere;margin-top:6px;font-size:14px}
+#progress{accent-color:var(--mint);display:block;width:100%;height:7px}
+@media(max-width:440px){#transfer{padding:14px}#transfer #cliptitle{font-size:19px}}
+#transfer button{overflow-wrap:anywhere;max-width:100%}
+#transfer p{margin:8px 0;font-size:14px}
+#toast{position:fixed;bottom:15px;left:50%;transform:translateX(-50%);background:#123548;color:white;border:1px solid #496375;border-radius:12px;padding:8px 16px;z-index:5;pointer-events:none}
+header.live{padding:7px 12px;gap:8px;flex-wrap:wrap}
+@media(max-width:750px){header.live svg,header.live strong{display:none}header.live #state{margin-left:0;margin-right:auto}header.live #images{display:none}}
+[hidden]{display:none!important}
+@media(max-width:540px){header{gap:9px;padding:12px}#state{font-size:12px}header.live strong{display:none}.note{gap:7px;font-size:12px}}
+@media(max-height:560px){main{padding:1rem}.scene{display:none}}
+</style>
+<header>
+<svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="10" fill="#83efd0"/><path d="M10 8v16m13-16-12 9m5-4 7 11" fill="none" stroke="#092934" stroke-width="3" stroke-linecap="round"/></svg>
+<strong>Карита</strong>
+<span hidden id="network" title="Закрытая ссылка через сервер Кариты"><svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="7" width="11" height="8" rx="2"/><path d="M5 7V4.5a3 3 0 0 1 6 0V7M8 10v2"/></svg>Tailscale</span>
+<span id="state" role="status">Гостевой вход</span>
+<span hidden id="clock"></span>
+<a id="images" hidden target="_blank" rel="noopener noreferrer">Студия</a>
+<button id="internet" hidden>Интернет</button>
+<button id="quality" hidden>Быстро</button>
+<button id="clip" hidden>Буфер</button><button hidden id="exit">Выйти</button></header>
+<main>
+<svg class="scene" viewBox="0 0 300 154" fill="none" aria-hidden="true">
+<defs>
+<linearGradient id="sky" x2="0.35" y2="1"><stop stop-color="#253f76"/><stop offset="1" stop-color="#80e4db"/></linearGradient>
+<clipPath id="screen"><rect x="64" y="12" width="172" height="108" rx="9"/></clipPath>
+</defs>
+<g stroke="#86c7d7" opacity=".58"><path d="M38 43v14m-7-7h14m211-30v10m-5-5h10M48 127v10m-5-5h10m94-10v18m6-18v18m-30 2h54"/><rect x="58" y="6" width="184" height="120" rx="14"/></g>
+<g clip-path="url(#screen)"><path fill="url(#sky)" d="M64 12h172v108H64z"/><circle cx="181" cy="50" r="17" fill="#fff6d0"/>
+<path d="M60 99 104 48l19 22 13-11 38 41 45-46 22 28v40H60" fill="#30557b"/>
+<path d="m60 76 41 14 60-19 25 13 55-17v59H60" fill="#193e5b"/>
+<path d="M63 93q36-5 72 6t103-14v38H63" fill="#122d46"/>
+<path stroke="#74d2cb" opacity=".7" d="M93 100h27m29 7h31m-51 4h12m40-10h16"/>
+</g>
+<path d="m210 88 53 24-22 6-10 21z" fill="#83efd0" stroke="#102c3c" stroke-width="4" stroke-linejoin="round"/>
+</svg>
+<h1 id="title">Общий рабочий стол</h1>
+<p id="info" aria-live="polite">Попросите владельца пригласить вас. Затем отправьте <code>/rdp</code> Карите в личном чате и откройте полученную ссылку.</p>
+<div hidden id="challenge"><output id="verify"></output><a id="telegram" target="_blank" rel="noopener noreferrer" hidden>Открыть Кариту в Telegram ↗</a></div>
+<button hidden id="join">Подключиться →</button>
+<div class="note" id="note">Общий экран <span>•</span> Время указано в Карите</div>
+</main>
+<div hidden id="desk"></div>
+<div role="status" id="toast" hidden></div>
+<dialog id="web" aria-labelledby="webTitle">
+<button id="webClose">К столу</button>
+<h2 id="webTitle">Интернет</h2>
+<p>Сайты откроются в новой вкладке на вашем устройстве. Стол останется подключён.</p>
+<input id="webInput" type="text" inputmode="search" maxlength="2048" placeholder="Что найти или какой сайт открыть?" aria-label="Запрос или адрес сайта" autocomplete="off" spellcheck="false">
+<nav aria-label="Способ поиска">
+<button id="askWeb" hidden>Спросить Кариту</button>
+<a id="webGo" target="_blank" rel="noopener noreferrer" href="https://www.google.com/">Открыть Google ↗</a>
+</nav>
+<small id="webPrivacy" hidden>Карита покажет ответ здесь. Запрос до 500 символов отправляется в Groq только по кнопке. Не вводите секреты.</small>
+<div role="status" id="webAnswer"></div>
+<button id="webCopy" hidden>Копировать ответ</button>
+<nav aria-label="Быстрые ссылки">
+<a href="https://www.bing.com/" target="_blank" rel="noopener noreferrer">Bing ↗</a>
+<a href="https://github.com/" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+<a href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer">ChatGPT ↗</a>
+</nav>
+<small id="webHint"></small>
+</dialog>
+<dialog id="transfer" aria-labelledby="cliptitle">
+<button id="back" class="secondary">К столу ↗</button><strong id="cliptitle">Буфер обмена</strong>
+<div id="fileHelp" hidden><span id="fileReason"></span>
+<a hidden id="ownerEntry" target="_blank" rel="noopener noreferrer">Открыть личный вход владельца в Telegram ↗</a></div>
+<section id="filePane" hidden>
+<div class="strip"><strong>На машину</strong><small>До 16 файлов по 32 МБ</small></div>
+<input id="pickFiles" type="file" multiple hidden>
+<button id="choose">↑ Выбрать на устройстве<span>Или перетащите сюда файлы · Ctrl+V</span></button>
+<button id="openFolder" class="link">Открыть папку на машине ↗</button>
+<p id="folder"></p>
+<div class="strip"><strong>С машины</strong><button id="dest" class="link" hidden>Выбрать папку на устройстве</button></div>
+<div class="from"><button id="pickRemote">↓ Выбрать на машине</button>
+<button id="getFiles" class="secondary">Забрать из буфера</button></div>
+<small>Можно выделить файлы на столе и нажать Ctrl+C.</small>
+<div role="status" id="fileStatus"></div><div id="downloads"></div>
+<progress hidden id="progress" aria-label="Передано"></progress>
+</section>
+<details id="textPane" open><summary>Текст</summary>
+<p>Вставьте текст для отправки или получите его со стола.</p>
+<textarea rows="3" spellcheck="false" id="value" aria-label="Текст для переноса" placeholder="Текст до 256 КБ"></textarea>
+<button id="pull">С машины</button> <button id="push">На машину</button> <button id="copy" class="secondary">Копировать себе</button>
+<p id="status" role="status"></p>
+</details>
+</dialog>
+<script type="module">
+const el=id=>document.getElementById(id)
+const tailnet=location.port==='11443'
+if(tailnet){
+ el('network').hidden=false
+ el('state').textContent='Закрытый вход'
+ el('title').textContent='Рабочий стол через Tailscale'
+ el('info').textContent='Подключение к сети есть. Для входа откройте свою ссылку из Кариты. Участникам доступна команда /rdp, владельцу — /rdp vpn.'
+ el('note').textContent='Подтверждение в Telegram · Ссылка на 5 минут'
+}
+const personal=location.hash.startsWith('#desk/')
+let token=location.hash.slice(personal?6:1)
+history.replaceState(null,'','/')
+const main=document.querySelector('main')
+const header=document.querySelector('header')
+if(/^[a-f0-9]{48}$/.test(token)){
+ if(tailnet)el('note').textContent='Оставьте Tailscale включённым до конца сеанса'
+ el('info').textContent='Экран видят и другие участники. Не вводите личные данные. После выхода получите новую ссылку через Кариту.'
+ if(personal){
+  el('title').textContent='Личный рабочий стол'
+  el('info').textContent='У вас отдельные окна и мышь. Сохраняйте документы в домашней папке. Окна закроются в конце срока доступа.'
+  el('note').textContent='Стол без сети · Поиск в панели «Интернет»'
+ }
+ el('join').hidden=false
+}
+const join=el('join')
+const dialog=el('transfer')
+let notice
+const toast=t=>{
+ el('toast').textContent=t
+ el('toast').hidden=false
+ clearTimeout(notice)
+ notice=setTimeout(()=>el('toast').hidden=true,3400)
+}
+function attachInternet(sock,signal){
+ const panel=el('web'), input=el('webInput'), link=el('webGo'), ask=el('askWeb'), result=el('webAnswer'), copy=el('webCopy')
+ const destination=()=>{
+  const q=input.value.trim()
+  let address
+  if(/^[a-z][\w+.-]*:/i.test(q)||q.startsWith('//')||(!/\s/.test(q)&&q.split('/')[0].includes('.'))){
+   try{
+    const url=new URL(/^[a-z][\w+.-]*:/i.test(q)?q:'https://'+q)
+    if(url.protocol==='https:' && url.hostname.includes('.') && !url.username && !url.password && !/[\\\s]/.test(q))address=url
+   }catch{}
+   if(!address){
+    link.removeAttribute('href')
+    link.textContent='Укажите адрес https:// без пароля'
+    return
+   }
+  }
+  link.href=address?address.href:q?'https://www.google.com/search?q='+encodeURIComponent(q):'https://www.google.com/'
+  link.textContent=address?'Открыть '+address.hostname+' ↗':q?'Найти в Google ↗':'Открыть Google ↗'
+ }
+ input.oninput=destination
+ input.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing&&link.hasAttribute('href'))link.click()}
+ el('internet').onclick=()=>{panel.showModal();input.focus()}
+ el('webClose').onclick=()=>panel.close()
+ copy.onclick=async()=>{
+  try{
+   await navigator.clipboard.writeText(result.textContent)
+   copy.textContent='Скопировано'
+  }catch{
+   const range=document.createRange()
+   range.selectNodeContents(result)
+   window.getSelection().removeAllRanges()
+   window.getSelection().addRange(range)
+   copy.textContent='Нажмите Ctrl+C'
+  }
+ }
+ ask.onclick=()=>{
+  const q=input.value.trim()
+  if(ask.hidden||ask.disabled||sock.readyState!==1)return
+  copy.hidden=true
+  if(!q||q.length>500){result.textContent='Введите запрос до 500 символов.';input.focus();return}
+  ask.disabled=true
+  result.textContent='Карита ищет ответ…'
+  sock.send('web:'+q)
+ }
+ sock.addEventListener('message',e=>{
+  if(typeof e.data!=='string'||!e.data.startsWith('web:'))return
+  e.stopImmediatePropagation()
+  const msg=e.data.slice(4)
+  ask.disabled=false
+  ask.hidden=el('webPrivacy').hidden=msg==='denied'
+  if(msg==='ready')return
+  if(msg==='denied'){result.textContent='Поиск через Кариту выключен владельцем.';return}
+  if(msg.startsWith('error:')){result.textContent=msg.slice(6);return}
+  if(!msg.startsWith('answer:'))return
+  result.textContent='Ответ ИИ · проверьте источники\n\n'+msg.slice(7)
+  copy.textContent='Копировать ответ'
+  copy.hidden=false
+  if(!panel.open)toast('Ответ готов · откройте «Интернет»')
+ },{capture:true,signal})
+ signal.addEventListener('abort',()=>{
+  panel.close()
+  input.value=result.textContent=''
+  destination()
+  el('internet').hidden=ask.hidden=el('webPrivacy').hidden=copy.hidden=true
+  ask.disabled=false
+  el('internet').onclick=ask.onclick=panel.onclose=null
+ })
+}
+function attachFiles(sock,signal,send,read,justCopied,canTransfer,bot){
+ const pane=el('filePane'), status=el('fileStatus'), picker=el('pickFiles'), list=el('downloads')
+ const help=el('fileHelp'), reason=el('fileReason'), entry=el('ownerEntry'), progress=el('progress')
+ help.hidden=false
+ reason.textContent=canTransfer?'Подключаем передачу файлов…':'В гостевом буфере доступен только текст. Для файлов попросите личный стол. Если вы владелец, отправьте Карите /rdp me.'
+ if(!canTransfer&&/^[a-zA-Z0-9_]{5,32}$/.test(bot)){
+  entry.href='https://t.me/'+bot+'?start=rdpme'
+  entry.hidden=false
+ }
+ const limit=32*1024*1024
+ let folder='', target=null, receive=null, busy=false, acknowledgements=0, picking=false
+ const paths=new Map()
+ const good=name=>typeof name==='string' && name.trim()===name && name!=='' && !name.startsWith('.') && !/[\\/:*?"<>|\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(name) && new TextEncoder().encode(name).length<=210
+ const say=message=>{
+  if(signal.aborted)return
+  progress.hidden=true;status.removeAttribute('data-error');status.textContent=message
+  if(!dialog.open)toast(message)
+ }
+ const error=message=>{
+  if(signal.aborted)return
+  picking=false
+  if(!folder){help.hidden=false;reason.textContent=message}
+  if(!dialog.open)dialog.showModal()
+  say(message);status.setAttribute('data-error','')
+ }
+ const advance=(name,n,total)=>{
+  progress.hidden=false;progress.max=total||1;progress.value=n
+  status.removeAttribute('data-error')
+  status.textContent=name+' · '+Math.round(n*100/progress.max)+'%'
+ }
+ const frame=obj=>send(JSON.stringify(obj))
+ const upload=async batch=>{
+  if(!folder||signal.aborted)return
+  if(busy||acknowledgements)return say('Дождитесь окончания отправки')
+  if(!batch.length||batch.length>16)return error('Выберите от 1 до 16 файлов.')
+  if(batch.some(file=>!good(file.name)||file.size>limit))return error('Проверьте имена файлов и размер до 32 МБ каждый.')
+  busy=true
+  try{
+   for(const [index,file] of batch.entries()){
+    frame({f:'start',name:file.name,size:file.size})
+    for(let n=0;n<file.size;n+=49152){
+     while(sock.bufferedAmount>300000&&!signal.aborted)await new Promise(r=>setTimeout(r,35))
+     if(signal.aborted)return
+     const bytes=new Uint8Array(await file.slice(n,n+49152).arrayBuffer())
+     let binary=''
+     for(let pos=0;pos<bytes.length;pos+=8192)binary+=String.fromCharCode(...bytes.subarray(pos,pos+8192))
+     frame({f:'chunk',data:btoa(binary)})
+     advance('На машину · '+(index+1)+' из '+batch.length+' · '+file.name,n+bytes.length,file.size)
+    }
+    acknowledgements++
+    frame({f:'end'})
+   }
+   if(acknowledgements)say('Ожидаем сохранения на машине…')
+  }catch{frame({f:'abort'});error('Не удалось прочитать файл. Выберите его ещё раз.')}
+  finally{busy=false}
+ }
+ const fallback=(blob,name)=>{
+  const a=document.createElement('a')
+  a.href=URL.createObjectURL(blob)
+  a.download=name
+  a.textContent='Скачать · '+name
+  a.className='download'
+  list.prepend(a)
+  paths.set(a,a.href)
+  if(paths.size>16){
+   const old=paths.keys().next().value
+   URL.revokeObjectURL(paths.get(old));paths.delete(old);old.remove()
+  }
+  a.click()
+  say('Если загрузка не началась, нажмите «Скачать» в буфере.')
+ }
+ const save=async transfer=>{
+  const blob=new Blob(transfer.chunks,{type:'application/octet-stream'})
+  const name=transfer.name
+  if(target){
+   try{
+    const parts=name.match(/^(.*?)(\.[^.]+)?$/u)
+    for(let i=0;i<1000;i++){
+     if(signal.aborted)return
+     const candidate=i?parts[1]+' ('+i+')'+(parts[2]||''):name
+     try{await target.getFileHandle(candidate);continue}catch(e){if(e.name!=='NotFoundError')throw e}
+     const file=await target.getFileHandle(candidate,{create:true})
+     const writable=await file.createWritable()
+     try{await writable.write(blob);await writable.close()}catch(e){await writable.abort().catch(()=>{});throw e}
+     say('Сохранено · '+folder+' / '+candidate)
+     return
+    }
+   }catch{target=null;el('dest').textContent='Выбрать папку на устройстве'}
+  }
+  if(!signal.aborted)fallback(blob,name)
+ }
+ let saving=Promise.resolve()
+ el('dest').hidden=!window.showDirectoryPicker
+ el('dest').onclick=async()=>{
+  try{
+   const root=await window.showDirectoryPicker({mode:'readwrite',id:'karita-files'})
+   const dir=await root.getDirectoryHandle('Карита',{create:true})
+   target=await dir.getDirectoryHandle(folder,{create:true})
+   el('dest').textContent='Папка · '+root.name+' / Карита / '+folder
+   say('Следующие файлы со стола сохранятся в этой папке.')
+  }catch(e){if(e.name!=='AbortError')say('Нет доступа к папке. Используем загрузки браузера.')}
+ }
+ el('choose').onclick=()=>picker.click()
+ picker.onchange=()=>{upload(Array.from(picker.files));picker.value=''}
+ el('getFiles').onclick=()=>{status.textContent='';read()}
+ el('pickRemote').onclick=()=>{
+  if(!folder)return
+  picking=true
+  dialog.close()
+  frame({f:'pick'})
+  toast('На удалённом столе выберите файлы и нажмите «Скачать».')
+ }
+ el('openFolder').onclick=()=>{
+  if(!folder)return
+  dialog.close()
+  frame({f:'open'})
+ }
+ window.addEventListener('paste',e=>{
+  if(el('web').open||!folder||!e.clipboardData?.files.length)return
+  e.preventDefault();e.stopImmediatePropagation()
+  upload(Array.from(e.clipboardData.files))
+ },{capture:true,signal})
+ window.addEventListener('dragover',e=>{
+  if(!e.dataTransfer.types.includes('Files'))return
+  e.preventDefault()
+  e.dataTransfer.dropEffect=folder?'copy':'none'
+  if(folder)el('choose').classList.add('drag')
+ },{signal})
+ window.addEventListener('dragleave',()=>el('choose').classList.remove('drag'),{signal})
+ window.addEventListener('drop',e=>{
+  el('choose').classList.remove('drag')
+  if(!e.dataTransfer.files.length)return
+  e.preventDefault()
+  if(el('web').open)return
+  if(!folder){if(!dialog.open)dialog.showModal();return}
+  upload(Array.from(e.dataTransfer.files))
+ },{signal})
+ signal.addEventListener('abort',()=>{
+  pane.hidden=true;receive=target=null;folder=''
+  entry.hidden=help.hidden=progress.hidden=true
+  entry.removeAttribute('href')
+  el('textPane').open=true
+  el('dest').textContent='Выбрать папку на устройстве'
+  el('clip').textContent='Буфер'
+  el('folder').textContent=status.textContent=''
+  for(const url of paths.values())URL.revokeObjectURL(url)
+  paths.clear();list.replaceChildren()
+ })
+ return {
+  enabled:()=>!!folder,
+  offline:()=>{
+   folder='';pane.hidden=true;receive=null;acknowledgements=0;picking=false
+   help.hidden=false
+   reason.textContent='Буфер отключился. Закройте панель и откройте её снова.'
+  },
+  event:msg=>{
+   if(canTransfer&&msg.f==='ready'&&/^[a-zA-Z0-9_-]{1,70}$/.test(msg.name)){
+    folder=msg.name
+    pane.hidden=false
+    help.hidden=true
+    if(!dialog.open)el('textPane').open=false
+    el('folder').textContent='Рабочий стол / Карита / '+folder
+    el('cliptitle').textContent='Буфер обмена'
+    el('clip').textContent='Буфер и файлы'
+    status.textContent='Файлы сохранятся в загрузках браузера.'
+    return
+   }
+   if(msg.f==='error'){acknowledgements=0;receive=null;error(msg.message);return}
+   if(!folder)return
+   if(msg.f==='cancel'){
+    picking=false
+    if(!dialog.open)dialog.showModal()
+    say('Выбор отменён.')
+   }else if(msg.f==='offer'){
+    if(!picking&&(justCopied()||target&&document.hasFocus())&&!dialog.open)read()
+    else say('Файл в буфере · нажмите «Забрать из буфера»')
+   }else if(msg.f==='saved'){
+    acknowledgements=Math.max(0,acknowledgements-1)
+    say('На машине · '+folder+' / '+msg.name)
+   }else if(msg.f==='start' && good(msg.name)&&Number.isSafeInteger(msg.size)&&msg.size>=0&&msg.size<=limit){
+    if(picking&&!dialog.open)dialog.showModal()
+    picking=false
+    receive={name:msg.name,size:msg.size,chunks:[],bytes:0}
+   }else if(msg.f==='chunk'&&receive){
+    const bytes=Uint8Array.from(atob(msg.data),c=>c.charCodeAt(0))
+    receive.bytes+=bytes.length
+    if(receive.bytes>receive.size){receive=null;return}
+    receive.chunks.push(bytes)
+    advance('С машины · '+receive.name,receive.bytes,receive.size)
+   }else if(msg.f==='abort'){receive=null}
+   else if(msg.f==='end'&&receive){
+    const done=receive
+    receive=null
+    if(done.bytes===done.size)saving=saving.then(()=>save(done)).catch(()=>error('Выберите другую папку.'))
+   }
+  }
+ }
+}
+function attachClipboard(rfb,sock,signal,kind,bot,mode){
+ const value=el('value'), status=el('status')
+ let paste=false, shiftPaste=false, copyUntil=0, fetching=false, manual=false
+ const send=message=>{if(sock.readyState===1)sock.send('clip:'+message)}
+ const panel=(message='')=>{
+  if(!dialog.open)dialog.showModal()
+  status.textContent=message
+ }
+ const push=(text,immediate=false)=>{
+  if(!text||new TextEncoder().encode(text).length>262144||text.includes('\0'))return panel('Нужен текст до 256 КБ.')
+  paste=immediate
+  send(JSON.stringify(text))
+  status.textContent='Передаём…'
+ }
+ const pull=()=>{fetching=true;status.textContent='Читаем буфер…';send('null')}
+ const files=attachFiles(sock,signal,send,pull,()=>Date.now()<copyUntil,kind==='owner'||mode.startsWith('desk'),bot)
+ const copy=async text=>{
+  if(!text)return panel('В буфере нет текста.')
+  try{await navigator.clipboard.writeText(text);toast('Скопировано на устройство');status.textContent='Скопировано на устройство'}
+  catch{el('textPane').open=true;panel('Выделенный текст можно скопировать через Ctrl+C.');value.value=text;value.focus();value.select()}
+ }
+ el('clip').hidden=false
+ let retry=false
+ el('clip').onclick=()=>{
+  if(retry){retry=false;send('watch')}
+  panel()
+ }
+ el('pull').onclick=pull
+ el('copy').onclick=()=>copy(value.value)
+ el('push').onclick=()=>push(value.value)
+ el('back').onclick=()=>dialog.close()
+ dialog.onclose=()=>{value.value='';rfb.focus()}
+ sock.addEventListener('message',e=>{
+  if(typeof e.data!=='string'||!e.data.startsWith('clip:'))return
+  e.stopImmediatePropagation()
+  const msg=e.data.slice(5)
+  if(msg==='offline'){paste=fetching=false;retry=true;files.offline();toast('Буфер недоступен. Откройте панель ещё раз.');return}
+  const text=JSON.parse(msg)
+  if(text&&typeof text==='object'){
+   if(['error','start','saved'].includes(text.f)){fetching=false;status.textContent=''}
+   files.event(text)
+   return
+  }
+  if(text===true){
+   if(paste){
+    rfb.sendKey(0xffe3,'ControlLeft',true)
+    if(shiftPaste)rfb.sendKey(0xffe1,'ShiftLeft',true)
+    rfb.sendKey(0x76,'KeyV')
+    if(shiftPaste)rfb.sendKey(0xffe1,'ShiftLeft',false)
+    rfb.sendKey(0xffe3,'ControlLeft',false)
+   }else{manual=true;toast('Текст на машине · Ctrl+V');status.textContent='Вернитесь к столу и нажмите Ctrl+V.'}
+   paste=false
+  }else if(fetching){
+   fetching=false
+   if(text&&dialog.open)el('textPane').open=true
+   if(!text&&files.enabled())el('fileStatus').textContent='Скопируйте файл или изображение на столе и повторите.'
+   value.value=text||''
+   status.textContent=text?'Нажмите «Копировать себе».':'Не найдено текста или доступных файлов. Скопируйте ещё раз.'
+  }
+  else if(text && Date.now()<copyUntil && document.hasFocus()){copyUntil=0;copy(text)}
+ },{capture:true,signal})
+ send('watch')
+ window.addEventListener('keydown',async e=>{
+  if(dialog.open||!e.ctrlKey||e.altKey||e.metaKey||!el('desk').contains(e.target))return
+  if(e.code==='KeyC'||e.code==='KeyX')copyUntil=Date.now()+3200
+  if(e.code!=='KeyV')return
+  if(manual){manual=false;return}
+  e.stopImmediatePropagation()
+  if(files.enabled()){
+   const handler=event=>{
+    window.removeEventListener('paste',handler,true)
+    if(event.clipboardData?.files.length)return
+    event.preventDefault()
+    if(!signal.aborted)push(event.clipboardData?.getData('text/plain'),true)
+   }
+   shiftPaste=e.shiftKey
+   window.addEventListener('paste',handler,{capture:true,once:true,signal})
+   setTimeout(()=>window.removeEventListener('paste',handler,true),400)
+   return
+  }
+  e.preventDefault()
+  if(e.repeat||paste)return
+  shiftPaste=e.shiftKey
+  try{
+   const text=await navigator.clipboard.readText()
+   if(!signal.aborted)push(text,true)
+  }catch{if(!signal.aborted){el('textPane').open=true;panel('Браузер ограничил вставку. Вставьте текст сюда и нажмите «На машину».');value.focus()}}
+ },{capture:true,signal})
+}
+const show=(title,info,note)=>{
+ el('title').textContent=title
+ el('info').textContent=info
+ el('note').textContent=note
+}
+join.onclick=async()=>{
+ join.hidden=true
+ el('state').textContent='Подключение'
+ show('Открываем рабочий стол','Проверяем ссылку и ждём ответа машины. Оставьте страницу открытой.','Обычно это занимает несколько секунд')
+ let interval,sock,finished=false,until=0,connected=false
+ const active=new AbortController()
+ let timer=setTimeout(()=>end(1006),55000), verifyTimer
+ let bot="",kind=""
+ const clearChallenge=()=>{
+  clearInterval(verifyTimer)
+  el('verify').textContent=''
+  el('challenge').hidden=true
+  document.querySelector('.scene').hidden=false
+ }
+ const end=code=>{
+  if(finished)return
+  finished=true
+  clearChallenge()
+  active.abort()
+  if(dialog.open)dialog.close()
+  el('value').value=''
+  el('images').hidden=el('clip').hidden=el('quality').hidden=true
+  clearTimeout(timer)
+  clearInterval(interval)
+  if(sock)sock.close()
+  main.hidden=false
+  header.classList.remove('live')
+  el('clock').hidden=el('desk').hidden=el('exit').hidden=true
+  el('desk').replaceChildren()
+  el('state').textContent='Нет подключения'
+  const next='Напишите /rdp Карите. Если срок доступа ещё действует, вы сможете войти снова.'
+  if(code===4004){
+   token=''
+   show('Вход не подтверждён','Запросите новую ссылку в Карите через /rdp. Отправляйте число только в личный чат бота.','Подтверждение действует до 90 секунд')
+  }else if(code===4001){
+   token=''
+   show('Нужна новая ссылка','Эта ссылка уже использована, заменена или просрочена. Получите новую через /rdp в личном чате с Каритой.','Используйте последнюю ссылку')
+  }else if(code===4003 || code===1000 || (until&&until<=Date.now())){
+   token=''
+   show('Сеанс завершён',next,'Подключение закрыто')
+  }else if(token){
+   join.textContent='Попробовать ещё раз'
+   join.hidden=false
+   if(code===4002)show('Машина не отвечает','Ссылка не потрачена. Повторите попытку до указанного в Карите времени. Если ошибка повторится, попросите владельца проверить запуск машины.','Облачный рабочий стол недоступен')
+   else if(code===4005)show('Не загрузился просмотрщик','Проверьте интернет или откройте ссылку из Кариты в другом браузере.','Ссылка ещё не использована')
+   else show('Нет соединения','Проверьте интернет и повторите попытку. Если время входа истекло, запросите новую ссылку у Кариты.','В личном чате • /rdp')
+  }else{
+   show(connected?'Связь прервалась':'Не удалось открыть экран',next,'Вход по одной ссылке возможен один раз')
+  }
+ }
+ try{
+  const {default:RFB}=await import('/core/rfb.js')
+  if(finished)return
+  sock=new WebSocket('wss://'+location.host+'/session?clock=1&web=1')
+  attachInternet(sock,active.signal)
+  sock.binaryType='arraybuffer'
+  sock.onopen=()=>sock.send(token)
+  sock.addEventListener('close',event=>end(event.code),true)
+  // Keep the gateway's timer frames out of noVNC's binary decoder.
+  sock.addEventListener('message',event=>{
+   if(typeof event.data!=='string'||!/^clock:[0-9]+$/.test(event.data))return
+   event.stopImmediatePropagation()
+   const next=Date.now()+Number(event.data.slice(6))
+   if(until&&next-until>30000)el('state').textContent=el('state').dataset.mode+' · продлено'
+   until=next
+  },true)
+  sock.onmessage=({data})=>{
+   if(typeof data==='string' && data.startsWith('verify:')){
+    const parts=data.split(':')
+    kind=parts[2];bot=parts[3]
+    let left=Number(parts[4])
+    clearTimeout(timer)
+    timer=setTimeout(()=>end(4004),(left+4)*1000)
+    el('state').textContent='Telegram'
+    document.querySelector('.scene').hidden=true
+    el('challenge').hidden=false
+    el('verify').textContent=parts[1]
+    const direct=kind==='invite'
+    el('telegram').hidden=direct||!bot
+    if(bot)el('telegram').href='https://t.me/'+bot
+    show('Подтвердите вход',direct?'Сообщите число владельцу ссылки. Владелец должен отправить его Карите в личном чате.':'Отправьте эти 6 цифр Карите в личном чате Telegram. Затем вернитесь сюда. Не сообщайте число другим людям.','')
+    const countdown=()=>el('note').textContent='Осталось '+Math.max(0,left--)+' с'
+    countdown();verifyTimer=setInterval(countdown,1000)
+    return
+   }
+   if(data==='verified'){
+    clearChallenge();clearTimeout(timer);timer=setTimeout(()=>end(1006),55000)
+    show('Открываем рабочий стол','Вход подтверждён. Дождитесь загрузки экрана.','Идёт подключение')
+    return
+   }
+   if(!['view','control','desk1','desk2'].includes(data)){end();return}
+   token=''
+   sock.onmessage=null
+   try{
+    main.hidden=true
+    header.classList.add('live')
+    el('clock').hidden=el('desk').hidden=el('exit').hidden=false
+    const rfb=new RFB(el('desk'),sock)
+    rfb.scaleViewport=true
+    rfb.qualityLevel=5
+    rfb.compressionLevel=2
+    el('quality').textContent='Быстро'
+    el('quality').title='Сменить режим передачи изображения'
+    el('quality').hidden=false
+    el('quality').onclick=()=>{
+     const sharp=rfb.qualityLevel===5
+     rfb.qualityLevel=sharp?9:5
+     el('quality').textContent=sharp?'Чётко':'Быстро'
+     toast(sharp?'Выше качество изображения':'Меньше трафика')
+    }
+    if(kind!=='invite'&&bot){
+     el('images').hidden=false
+     el('images').href='https://t.me/'+bot+'?start=image'
+     el('images').textContent=kind==='owner'?'ChatGPT':'Студия'
+    }
+    rfb.viewOnly=data==='view'
+    el('internet').hidden=false
+    el('web').onclose=()=>rfb.focus()
+    el('webHint').textContent=(data.startsWith('desk')?'Личный стол изолирован от сети. ':'Сайты в облачном Chromium зависят от настроек среды. ')+(rfb.viewOnly?'':'Чтобы перенести текст, скопируйте его и нажмите Ctrl+V на столе.')
+    el('state').dataset.mode=el('state').textContent=rfb.viewOnly?'Только просмотр':data==='control'?'Общий · управление':'Личный стол '+data.slice(-1)
+
+    const tick=()=>{
+     if(!until){el('clock').textContent='…';return}
+     const left=Math.max(0,Math.ceil((until-Date.now())/1000))
+     const two=n=>String(n).padStart(2,'0')
+     el('clock').textContent=(left>=3600?Math.floor(left/3600)+':':'')+two(Math.floor(left/60)%60)+':'+two(left%60)
+     el('clock').style.color=left<120?'#ffcd90':''
+     // Only the server closes a session, including after a late extension.
+    }
+    tick()
+    interval=setInterval(tick,1000)
+    rfb.addEventListener('connect',()=>{connected=true;clearTimeout(timer);if(!rfb.viewOnly)attachClipboard(rfb,sock,active.signal,kind,bot,data)})
+    rfb.addEventListener('disconnect',()=>end(1006))
+    el('exit').onclick=()=>{end(1000);rfb.disconnect()}
+   }catch{end()}
+  }
+ }catch{end(4005)}
+}
+</script>
+</html>

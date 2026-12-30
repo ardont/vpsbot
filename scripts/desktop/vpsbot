@@ -1,0 +1,27 @@
+#!/bin/bash
+# Deploy only a vetted source bundle to the Cloud desktop, never live state.
+set -eu
+exec /usr/local/bin/karita-cloud '
+set -eu
+umask 077
+cd /workspace
+mkdir -p .karita-releases
+dir=$(mktemp -d .karita-releases/vpsbot.XXXXXXXX)
+tar --no-same-owner -xzf - -C "$dir"
+test -f "$dir/go.mod" && test -f "$dir/cmd/bot/main.go"
+if test -L vpsbot; then
+ case "$(readlink vpsbot)" in
+ .karita-releases/vpsbot.*) ;;
+ *) echo "Existing link belongs to someone else" >&2; exit 1 ;;
+ esac
+elif test -e vpsbot; then
+ echo "Existing folder preserved" >&2
+ exit 1
+fi
+ln -s "$dir" "$dir.new"
+mv -T "$dir.new" vpsbot
+mkdir -p "$HOME/Desktop"
+if ! test -e "$HOME/Desktop/VPSBot"; then
+ ln -s /workspace/vpsbot "$HOME/Desktop/VPSBot"
+fi
+' < /opt/karita-cloud/vpsbot-source.tar.gz

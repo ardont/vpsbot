@@ -1,0 +1,70 @@
+#!/usr/bin/python3 -I
+"""Choose a local owner connection. No access tokens or account data are stored."""
+import os
+from pathlib import Path
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+base = Path(__file__).resolve().parent
+window = Gtk.Window(title="Карита · Подключение")
+window.set_resizable(False)
+window.set_position(Gtk.WindowPosition.CENTER)
+window.connect("destroy", Gtk.main_quit)
+window.connect("key-press-event", lambda w, event: w.destroy() if event.keyval == Gdk.KEY_Escape else False)
+css = Gtk.CssProvider()
+css.load_from_data(b"""
+window {background: #102537; color: #f0f8ff;}
+label {font-family: Sans; font-size: 15px; color: #bfd2df;}
+#title {font-size: 23px; font-weight: bold; color: #f0f8ff;}
+button {background: #203d54; padding: 14px 18px; border-radius: 12px;
+        border: 1px solid #416079; box-shadow: none; text-shadow: none;}
+button:hover, button:focus {border-color: #85efd1; background: #294d64;}
+button label {font-size: 14px;}
+#primary {background: #163f41; border-color: #4a9d8b;}
+#primary:hover, #primary:focus {background: #1b5253; border-color: #85efd1;}
+#heading {font-weight: bold; color: #ffffff; font-size: 17px;}
+#primary #heading {color: #85efd1;}
+#foot {font-size: 13px; color: #a9bfce;}
+""")
+Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+
+def label(text, name):
+    item = Gtk.Label(label=text, xalign=0)
+    item.set_name(name)
+    return item
+
+
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+box.set_border_width(24)
+box.add(label("Как открыть рабочий стол?", "title"))
+box.add(label("Оба варианта откроют тот же экран владельца.", "intro"))
+note = label("Для выдачи временного доступа напишите Карите /rdp.", "foot")
+
+
+def launch(_, program):
+    try:
+        os.execv(base / program, [program])
+    except OSError:
+        note.set_text("Не удалось запустить подключение. Проверьте ярлык.")
+
+
+for program, title, description in (
+    ("codex-rdp", "Напрямую через Codex   →", "Без сервера Кариты. Нужен вход в Codex на ноутбуке."),
+    ("karita-rdp", "Через Кариту   →", "Через финский сервер. Включите Tailscale на ноутбуке."),
+):
+    button = Gtk.Button()
+    if program == "codex-rdp":
+        button.set_name("primary")
+    content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+    content.add(label(title, "heading"))
+    content.add(label(description, "description"))
+    button.add(content)
+    button.connect("clicked", launch, program)
+    box.add(button)
+box.add(note)
+window.add(box)
+window.show_all()
+Gtk.main()

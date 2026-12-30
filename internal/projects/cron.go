@@ -74,9 +74,11 @@ func (m *Manager) DeleteSchedule(projectName, jobID string) error {
 	}
 
 	newScheds := make([]CronJob, 0, len(proj.Schedules))
+	cloud := false
 	found := false
 	for _, j := range proj.Schedules {
 		if j.ID == jobID {
+			cloud = j.Type == "cloud"
 			found = true
 			continue
 		}
@@ -87,14 +89,17 @@ func (m *Manager) DeleteSchedule(projectName, jobID string) error {
 		return ErrScheduleNotFound
 	}
 
+	before := proj.Schedules
 	proj.Schedules = newScheds
 	proj.LastActivity = time.Now()
 
 	if err := m.save(); err != nil {
+		proj.Schedules = before
 		return err
 	}
-
-	_ = m.syncCrontabLocked()
+	if !cloud {
+		_ = m.syncCrontabLocked()
+	}
 	return nil
 }
 
@@ -114,9 +119,12 @@ func (m *Manager) ToggleSchedule(projectName, jobID string) (bool, error) {
 			proj.LastActivity = time.Now()
 			newVal := proj.Schedules[i].Enabled
 			if err := m.save(); err != nil {
+				proj.Schedules[i].Enabled = !newVal
 				return false, err
 			}
-			_ = m.syncCrontabLocked()
+			if proj.Schedules[i].Type != "cloud" {
+				_ = m.syncCrontabLocked()
+			}
 			return newVal, nil
 		}
 	}
@@ -134,7 +142,7 @@ func (m *Manager) ListSchedules(projectName string) ([]CronJob, error) {
 		return nil, ErrProjectNotFound
 	}
 
-	return proj.Schedules, nil
+	return append([]CronJob(nil), proj.Schedules...), nil
 }
 
 // RecordJobRun updates the execution timestamp and status of a job.
@@ -149,6 +157,9 @@ func (m *Manager) RecordJobRun(projectName, jobID, status, errStr string) error 
 
 	for i := range proj.Schedules {
 		if proj.Schedules[i].ID == jobID {
+			if status == "выполняется" && !proj.Schedules[i].Enabled {
+				return ErrScheduleNotFound
+			}
 			now := time.Now()
 			proj.Schedules[i].LastRunAt = &now
 			proj.Schedules[i].LastStatus = status
@@ -177,7 +188,7 @@ func (m *Manager) syncCrontabLocked() error {
 	hasJobs := false
 	for pName, proj := range m.data.Projects {
 		for _, job := range proj.Schedules {
-			if !job.Enabled {
+			if !job.Enabled || job.Type == "cloud" {
 				continue
 			}
 			hasJobs = true
@@ -268,4 +279,25 @@ func (m *Manager) ExecuteScript(ctx context.Context, projectName, scriptName str
 	}
 
 	return combinedOutput, duration, nil
+}
+
+// Cloud entries are evaluated in the bot, never written to root's crontab.
+func (m *Manager) AddCloudSchedule(project, expr, name, digest string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.data.Projects[project]
+	if p == nil {
+		return ErrProjectNotFound
+	}
+	for _, j := range p.Schedules {
+		if j.Type == "cloud" && j.Command == name && j.CronExpr == expr {
+			return fmt.Errorf("такое расписание уже есть")
+		}
+	}
+	p.Schedules = append(p.Schedules, CronJob{ID: GenerateJobID(), CronExpr: expr, Command: name, ScriptDigest: digest, Type: "cloud", Description: "Облачная машина · МСК", Enabled: true, CreatedAt: time.Now()})
+	if err := m.save(); err != nil {
+		p.Schedules = p.Schedules[:len(p.Schedules)-1]
+		return err
+	}
+	return nil
 }

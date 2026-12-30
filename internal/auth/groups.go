@@ -13,9 +13,9 @@ import (
 type GroupAccessMode string
 
 const (
-	GroupModeAdminOnly  GroupAccessMode = "admin_only"  // Only bot admin can invoke commands
-	GroupModeAuthorized GroupAccessMode = "authorized"  // Only authorized users / allowed users
-	GroupModeAll        GroupAccessMode = "all"         // Anyone in the group can invoke bot
+	GroupModeAdminOnly  GroupAccessMode = "admin_only" // Only bot admin can invoke commands
+	GroupModeAuthorized GroupAccessMode = "authorized" // Only authorized users / allowed users
+	GroupModeAll        GroupAccessMode = "all"        // Anyone in the group can invoke bot
 )
 
 // GroupReminder represents a scheduled group notification.
@@ -74,14 +74,25 @@ func NewGroupStore(filePath string, adminID int64) (*GroupStore, error) {
 		Groups:   make(map[int64]*GroupConfig),
 	}
 
-	if data, err := os.ReadFile(cleanPath); err == nil {
-		_ = json.Unmarshal(data, gs)
+	data, err := os.ReadFile(cleanPath)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
 	}
-
-	if gs.Groups == nil {
-		gs.Groups = make(map[int64]*GroupConfig)
+	needsSave := os.IsNotExist(err)
+	if !needsSave {
+		gs.Groups = nil
+		if err = json.Unmarshal(data, gs); err != nil {
+			return nil, fmt.Errorf("read %s: %w", cleanPath, err)
+		}
+		if gs.Groups == nil {
+			return nil, fmt.Errorf("missing Groups in %s", cleanPath)
+		}
+		for id, entry := range gs.Groups {
+			if entry == nil {
+				return nil, fmt.Errorf("null record %d in %s", id, cleanPath)
+			}
+		}
 	}
-
 	// Guarantee slices initialized
 	for _, g := range gs.Groups {
 		if g.Reminders == nil {
@@ -442,12 +453,5 @@ func (gs *GroupStore) GetDueReminders(nowMSK time.Time) []DueReminder {
 }
 
 func (gs *GroupStore) save() error {
-	dir := filepath.Dir(gs.filePath)
-	_ = os.MkdirAll(dir, 0750)
-
-	data, err := json.MarshalIndent(gs, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(gs.filePath, data, 0600)
+	return saveJSON(gs.filePath, gs)
 }
