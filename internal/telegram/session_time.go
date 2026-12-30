@@ -28,6 +28,9 @@ func durationLabel(value time.Duration) string {
 	return fmt.Sprintf("%d мин", mins)
 }
 func modeLabel(mode string) string {
+	if mode == "desk" {
+		return "Личный стол"
+	}
 	if mode == "control" {
 		return "Управление"
 	}
@@ -145,10 +148,10 @@ func (d *desktopAccess) sendClock(id int64, ctx context.Context, write func(int,
 	}
 }
 
-func (d *desktopAccess) sessionRows(owner int64, names map[int64]string) ([]buttons, int, int) {
+func (d *desktopAccess) sessionRows(owner int64, names map[int64]string) ([]buttons, int, int, int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	active, pending := 0, 0
+	active, pending, reserved := 0, 0, 0
 	var ids []int64
 	for id, g := range d.grants {
 		if !time.Now().Before(g.until) {
@@ -179,6 +182,10 @@ func (d *desktopAccess) sessionRows(owner int64, names map[int64]string) ([]butt
 		if g.repeat {
 			state = "повторно до " + g.until.In(moscow).Format("15:04")
 		}
+		if g.seat != 0 {
+			reserved++
+			label = fmt.Sprintf("Стол %d · %s", g.seat, label)
+		}
 		if g.ctx != nil {
 			if g.token != "" {
 				state = "подключается"
@@ -188,7 +195,7 @@ func (d *desktopAccess) sessionRows(owner int64, names map[int64]string) ([]butt
 		}
 		rows = append(rows, row(btn(label+"  ·  "+state+"  ›", "k:session:"+who)))
 	}
-	return rows, active, pending
+	return rows, active, pending, reserved
 }
 
 func (b *Bot) guestPanel(id int64, mid int) {
@@ -197,8 +204,8 @@ func (b *Bot) guestPanel(id int64, mid int) {
 	for _, u := range b.auth.ListUsers() {
 		names[u.ID] = userLabel(u)
 	}
-	rows, active, pending := d.sessionRows(id, names)
-	text := fmt.Sprintf("<b>Рабочий стол</b>   ·   общий экран\n\nПодключено  <b>%d</b>     Могут войти  <b>%d</b>\n\n<b>Участнику</b> — выберите человека, режим и срок. Можно разрешить повторные входы.\n<b>По ссылке</b> — один вход без регистрации. Не передавайте ссылку посторонним.", active, pending)
+	rows, active, pending, reserved := d.sessionRows(id, names)
+	text := fmt.Sprintf("<b>Рабочие столы</b>   ·   свободно %d из 2\n\nПодключено  <b>%d</b>     Могут войти  <b>%d</b>\n\n<b>Для параллельной работы</b> выберите участника → «Личный стол». У каждого свои окна и мышь.\n\n<b>Общий экран</b> и прямые ссылки показывают ваш рабочий стол. Управление даёт доступ к файлам машины, включая папки участников.", 2-reserved, active, pending)
 	if active+pending > 0 {
 		text += "\n\nНажмите на запись, чтобы продлить или отозвать доступ. Время по Москве."
 	}
@@ -219,7 +226,7 @@ func (b *Bot) sessionCard(id int64, mid int, target int64) {
 		b.guestPanel(id, mid)
 		return
 	}
-	repeat := g.repeat
+	repeat, seat := g.repeat, g.seat
 	active, mode, rev, until, duration := g.ctx != nil && g.token == "", g.mode, g.revision, g.until, g.duration
 	d.mu.Unlock()
 	who := fmt.Sprintf("Пользователь  <code>%d</code>", target)
@@ -231,6 +238,9 @@ func (b *Bot) sessionCard(id int64, mid int, target int64) {
 	title := fmt.Sprintf("<b>%s</b>   ·   %s\n%s\n\n", modeLabel(mode), durationLabel(duration), who)
 	var rows []buttons
 	suffix := fmt.Sprintf(":%d:%s", target, rev)
+	if seat != 0 {
+		title += fmt.Sprintf("Выделен стол № %d.\n", seat)
+	}
 	if repeat {
 		title += "Повторные входы разрешены.\n"
 	}
@@ -273,7 +283,7 @@ func (b *Bot) askGuest(id int64, mid int, target int64, mode string, duration ti
 }
 
 func (b *Bot) askAccess(id int64, mid int, target int64, mode string, duration time.Duration, repeat bool) {
-	if duration < time.Minute || duration > maxSession || target <= 0 || (mode != "view" && mode != "control") || (repeat && target == id) {
+	if duration < time.Minute || duration > maxSession || target <= 0 || (mode != "view" && mode != "control" && !(mode == "desk" && repeat)) || (repeat && target == id) {
 		return
 	}
 	who := fmt.Sprintf("Участник  <code>%d</code>", target)
@@ -291,7 +301,7 @@ func (b *Bot) askAccess(id int64, mid int, target int64, mode string, duration t
 	}
 	text := fmt.Sprintf("<b>%s  ·  %s</b>\n%s\n\n%s\n\n%s\n\nНовый доступ заменит предыдущий для этого получателя.", modeLabel(mode), durationLabel(duration), who, screenWarning(mode), how)
 	var rows []buttons
-	if target != id {
+	if target != id && mode != "desk" {
 		suffix := fmt.Sprintf(":%d:%s:%d", target, mode, minutes)
 		rows = append(rows, row(btn(mark(!repeat)+"Один вход", "k:duration"+suffix), btn(mark(repeat)+"Входить повторно", "k:pass"+suffix)))
 	}

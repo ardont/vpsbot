@@ -36,6 +36,9 @@ var guestHTML []byte
 // A personal pass survives disconnects until its fixed deadline. Each link still admits one connection.
 type desktopGrant struct {
 	mode, token, revision string
+	seat                  int
+	desk                  *deskServer
+	expiry                *time.Timer
 	duration              time.Duration
 	repeat                bool
 	tokenUntil            time.Time
@@ -58,9 +61,7 @@ func (d *desktopAccess) stopRevision(id int64, rev string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if g := d.grants[id]; g != nil && (rev == "" || g.revision == rev) {
-		if g.cancel != nil {
-			g.cancel()
-		}
+		g.close()
 		delete(d.grants, id)
 	}
 }
@@ -69,9 +70,7 @@ func (d *desktopAccess) revokeAll() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for id, g := range d.grants {
-		if g.cancel != nil {
-			g.cancel()
-		}
+		g.close()
 		delete(d.grants, id)
 	}
 }
@@ -87,21 +86,33 @@ func (d *desktopAccess) inviteFor(id int64, mode string, duration time.Duration)
 func (d *desktopAccess) issue(id int64, mode string, duration time.Duration, repeat bool) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if duration < time.Minute || duration > maxSession || d.origin == "" || id <= 0 || (mode != "view" && mode != "control") {
+	if duration < time.Minute || duration > maxSession || d.origin == "" || id <= 0 || (mode != "view" && mode != "control" && !(mode == "desk" && repeat)) {
 		return false
 	}
 	rev := newSecret()
 	if rev == "" {
 		return false
 	}
-	if old := d.grants[id]; old != nil && old.cancel != nil {
-		old.cancel()
+	seat := 0
+	if mode == "desk" {
+		seat = d.freeSeat(id)
+		if seat == 0 {
+			return false
+		}
+	}
+	if old := d.grants[id]; old != nil {
+		old.close()
 	}
 	ttl := invitationTTL
 	if repeat {
 		ttl = duration
 	}
-	d.grants[id] = freshGrant(mode, rev, duration, ttl, repeat)
+	g := freshGrant(mode, rev, duration, ttl, repeat)
+	d.grants[id] = g
+	if seat != 0 {
+		g.seat = seat
+		g.expiry = time.AfterFunc(time.Until(g.until), func() { d.expireDesk(id, g) })
+	}
 	return true
 }
 
@@ -208,6 +219,16 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 		case "me":
 			b.ownerLink(id)
 			return
+		case "desk":
+			if len(args) == 3 {
+				target, err := strconv.ParseInt(args[1], 10, 64)
+				if err == nil && target > 0 && target != id && b.studioCanUse(target) && parseMinutes(args[2]) > 0 {
+					b.askAccess(id, 0, target, "desk", parseMinutes(args[2]), true)
+					return
+				}
+			}
+			b.sendText(id, "Для личного стола укажите ID участника и срок в минутах. Пример <code>/rdp desk 123456 60</code>.")
+			return
 		case "pass":
 			if len(args) == 4 {
 				target, err := strconv.ParseInt(args[2], 10, 64)
@@ -299,7 +320,7 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 		b.memberLink(id, "")
 		return
 	}
-	b.sendText(id, "<b>Общий рабочий стол</b>\nГость увидит ваши открытые окна. Управление даёт доступ к файлам и терминалу agent. Выдавайте его только доверенным людям.\n\n<code>/rdp me</code> — открыть самому\n<code>/rdp pass view ID 60</code> — повторные входы на час\n<code>/rdp view ID</code> — просмотр\n<code>/rdp control ID</code> — управление\n<code>/rdp link view</code> или <code>/rdp link control</code> — одноразовая ссылка для передачи гостю\n<code>/rdp revoke ID</code> — закрыть доступ\n<code>/rdp link view 60</code> — просмотр на час\n<code>/rdp default 60</code> — время новых подключений\n<code>/rdp extend ID 30</code> — добавить 30 минут\n<code>/rdp list</code> — состояние\n<code>/rdp close</code> — закрыть всем\n\n"+d.list())
+	b.sendText(id, "<b>Общий рабочий стол</b>\nГость увидит ваши открытые окна. Управление даёт доступ к файлам и терминалу agent. Выдавайте его только доверенным людям.\n\n<code>/rdp me</code> — открыть самому\n<code>/rdp desk ID 60</code> — отдельный стол на час\n<code>/rdp pass view ID 60</code> — повторные входы на час\n<code>/rdp view ID</code> — просмотр\n<code>/rdp control ID</code> — управление\n<code>/rdp link view</code> или <code>/rdp link control</code> — одноразовая ссылка для передачи гостю\n<code>/rdp revoke ID</code> — закрыть доступ\n<code>/rdp link view 60</code> — просмотр на час\n<code>/rdp default 60</code> — время новых подключений\n<code>/rdp extend ID 30</code> — добавить 30 минут\n<code>/rdp list</code> — состояние\n<code>/rdp close</code> — закрыть всем\n\n"+d.list())
 }
 
 func (b *Bot) startDesktop(ctx context.Context) {
@@ -368,9 +389,7 @@ func (b *Bot) startDesktop(ctx context.Context) {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		for _, g := range d.grants {
-			if g.cancel != nil {
-				g.cancel()
-			}
+			g.close()
 		}
 		d.origin = ""
 		d.grants = nil
@@ -424,7 +443,15 @@ func (b *Bot) serveGuest(w http.ResponseWriter, r *http.Request, origin, executa
 		reject(4002, "unavailable")
 		log.Print("[Desktop] bridge unavailable before RFB handshake")
 	}
-	cmd := exec.CommandContext(ctx, executable, fmt.Sprintf("timeout %d python3 /workspace/.karita-rdp/guest.py %s", int(maxSession.Seconds())+10, mode))
+	command := fmt.Sprintf("timeout %d python3 /workspace/.karita-rdp/guest.py %s", int(maxSession.Seconds())+10, mode)
+	if mode == "desk" {
+		command, mode = b.desktops.deskConnection(id, ctx, executable)
+		if command == "" {
+			offline()
+			return
+		}
+	}
+	cmd := exec.CommandContext(ctx, executable, command)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		offline()
@@ -510,6 +537,7 @@ func (d *desktopAccess) finish(id int64, ctx context.Context) {
 		g.cancel()
 		g.ctx, g.cancel = nil, nil
 		if (!g.repeat && g.token == "") || !time.Now().Before(g.until) {
+			g.close()
 			delete(d.grants, id)
 		}
 	}

@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	tg "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -12,6 +13,10 @@ func moscowDeadline(t time.Time) string { return t.In(moscow).Format("02.01 в 1
 func (b *Bot) grantMember(owner, target int64, mode string, duration time.Duration, repeat bool) {
 	d := &b.desktops
 	if owner != b.cfg.TelegramAdminID || target == owner || !b.studioCanUse(target) || !d.issue(target, mode, duration, repeat) {
+		if mode == "desk" {
+			b.sendText(owner, "Личный стол не выдан. Проверьте два места в /rdp и права участника. При занятых местах действующие сеансы продолжают работать.")
+			return
+		}
 		b.sendText(owner, "Доступ не выдан. Проверьте пользователя и состояние машины в /machine.")
 		return
 	}
@@ -21,13 +26,18 @@ func (b *Bot) grantMember(owner, target int64, mode string, duration time.Durati
 		d.mu.Unlock()
 		return
 	}
-	until := g.until
+	until, seat := g.until, g.seat
 	d.mu.Unlock()
 	summary := fmt.Sprintf("%s · один вход на %s. Войдите до %s.", modeLabel(mode), durationLabel(duration), moscowDeadline(until))
 	if repeat {
 		summary = fmt.Sprintf("%s · повторные входы до %s. До этого времени можно получать новые ссылки в /rdp.", modeLabel(mode), moscowDeadline(until))
 	}
-	notice := tg.NewMessage(target, "Рабочий стол доступен\n\n"+summary+"\n\nЭкран общий. Ссылку нельзя передавать другим.")
+	note := "Экран общий."
+	if seat != 0 {
+		summary = fmt.Sprintf("Стол № %d. %s", seat, summary)
+		note = "Отдельный рабочий стол без интернета. Смена раскладки — Alt + Shift. Сохраняйте файлы в домашней папке. Окна закроются в конце срока."
+	}
+	notice := tg.NewMessage(target, "Рабочий стол доступен\n\n"+summary+"\n\n"+note+" Ссылку нельзя передавать другим.")
 	notice.ReplyMarkup = tg.NewInlineKeyboardMarkup(row(btn("Получить ссылку", "rdp:new")))
 	delivery := "Карита отправила участнику кнопку входа."
 	if _, err := b.api.Send(notice); err != nil {
@@ -75,7 +85,12 @@ func (b *Bot) memberLink(id int64, replace string) {
 	if repeat {
 		text = fmt.Sprintf("%s · входить можно до %s", modeLabel(mode), moscowDeadline(until))
 	}
-	text += "\n\nОткройте до " + moscowDeadline(limit) + ". Экран общий. Не передавайте ссылку. Новая ссылка заменяет предыдущую."
+	note := "Экран общий."
+	if mode == "desk" {
+		link = strings.Replace(link, "/#", "/#desk/", 1)
+		note = "У вас свои окна и мышь. Сохраняйте файлы в домашней папке."
+	}
+	text += "\n\nОткройте до " + moscowDeadline(limit) + ". " + note + " Не передавайте ссылку. Новая ссылка заменяет предыдущую."
 	rows := []buttons{row(tg.NewInlineKeyboardButtonURL("Открыть рабочий стол  →", link)), row(btn("Получить новую ссылку", "rdp:new"))}
 	msg := tg.NewMessage(id, text)
 	msg.ReplyMarkup = tg.NewInlineKeyboardMarkup(rows...)

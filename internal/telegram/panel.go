@@ -183,8 +183,8 @@ func (b *Bot) person(id int64, mid int, target int64) {
 			rows = append(rows, row(btn("Модели  ·  "+b.auth.ImageAccess(target), "k:models"+suffix)))
 		}
 		if b.studioCanUse(target) {
-			title += "\n\n<b>Рабочий стол</b>\nВыберите режим, затем один или несколько входов и срок."
-			rows = append(rows, row(btn("🖥 Дать просмотр", "k:view"+suffix), btn("Дать управление", "k:control"+suffix)), row(btn("Закрыть доступ к экрану", "k:revoke"+suffix)))
+			title += "\n\n<b>Рабочий стол</b>\nДля независимой работы выберите «Личный стол». Общий экран показывает окна владельца."
+			rows = append(rows, row(btn("🖥 Личный стол", "k:desk"+suffix)), row(btn("Общий · смотреть", "k:view"+suffix), btn("Общий · управлять", "k:control"+suffix)), row(btn("Закрыть доступ к экрану", "k:revoke"+suffix)))
 		}
 		if u.Role == auth.RoleUser {
 			rows = append(rows, row(btn("Роль", "k:role"+suffix), btn("⏸ Пауза", "k:set"+suffix+":access:false")))
@@ -374,6 +374,10 @@ func (b *Bot) panelCallback(cb *tg.CallbackQuery, answer func(string, bool)) boo
 				}
 			}
 			b.person(id, mid, target)
+		case "desk":
+			if b.studioCanUse(target) {
+				b.askAccess(id, mid, target, "desk", b.desktops.defaultTime(), true)
+			}
 		case "view", "control":
 			if b.studioCanUse(target) {
 				b.askGuest(id, mid, target, op, b.desktops.defaultTime())
@@ -389,8 +393,11 @@ func (b *Bot) panelCallback(cb *tg.CallbackQuery, answer func(string, bool)) boo
 }
 
 func screenWarning(mode string) string {
+	if mode == "desk" {
+		return "Свои окна, мышь и папка с файлами. Без интернета и доступа к основному экрану. Сохраните работу до конца срока."
+	}
 	if mode == "control" {
-		return "<b>Управление</b> даёт доступ к общему экрану, файлам и терминалу agent. Разрешайте только доверенным людям."
+		return "<b>Общее управление</b> даёт доступ к мыши владельца, терминалу и файлам машины, включая папки участников. Для независимой работы выберите «Личный стол»."
 	}
 	return "<b>Просмотр</b> открывает весь экран. Спрячьте личные окна до выдачи ссылки."
 }

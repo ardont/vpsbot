@@ -56,12 +56,18 @@ button:focus-visible{outline:3px solid white;outline-offset:4px}
 <div hidden id="desk"></div>
 <script type="module">
 const el=id=>document.getElementById(id)
-let token=location.hash.slice(1)
+const personal=location.hash.startsWith('#desk/')
+let token=location.hash.slice(personal?6:1)
 history.replaceState(null,'','/')
 const main=document.querySelector('main')
 const header=document.querySelector('header')
 if(/^[a-f0-9]{48}$/.test(token)){
  el('info').textContent='Экран видят и другие участники. Не вводите личные данные. После выхода получите новую ссылку через Кариту.'
+ if(personal){
+  el('title').textContent='Личный рабочий стол'
+  el('info').textContent='У вас отдельные окна и мышь. Сохраняйте документы в домашней папке. Окна закроются в конце срока доступа.'
+  el('note').textContent='Без интернета · Повторный вход через /rdp'
+ }
  el('join').hidden=false
 }
 const join=el('join')
@@ -120,7 +126,7 @@ join.onclick=async()=>{
    until=next
   },true)
   sock.onmessage=({data})=>{
-   if(!['view','control'].includes(data)){end();return}
+   if(!['view','control','desk1','desk2'].includes(data)){end();return}
    token=''
    sock.onmessage=null
    try{
@@ -130,7 +136,7 @@ join.onclick=async()=>{
     const rfb=new RFB(el('desk'),sock)
     rfb.scaleViewport=true
     rfb.viewOnly=data==='view'
-    el('state').dataset.mode=el('state').textContent=rfb.viewOnly?'Только просмотр':'Управление'
+    el('state').dataset.mode=el('state').textContent=rfb.viewOnly?'Только просмотр':data==='control'?'Общий · управление':'Личный стол '+data.slice(-1)
 
     const tick=()=>{
      if(!until){el('clock').textContent='…';return}
