@@ -9,6 +9,8 @@ import (
 	"io"
 	"math/big"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -140,8 +142,7 @@ func (b *Bot) verifySocket(ws *websocket.Conn, id, account int64, ctx context.Co
 	}
 }
 
-// Only UTF-8 clipboard messages travel on this second SSH stream. The RFB
-// client never receives a token, a shell command or a choice of display.
+// Clipboard traffic uses a separate stream tied to the authenticated display.
 func (d *desktopAccess) clipCommand(id int64, ctx context.Context) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -158,7 +159,60 @@ func (d *desktopAccess) clipCommand(id int64, ctx context.Context) string {
 	return ""
 }
 
-func openClip(ctx context.Context, executable, command string, write func(int, []byte) error) io.WriteCloser {
+var folderName = regexp.MustCompile("^[A-Za-z0-9_]{1,40}$")
+
+// Anonymous or shared guests never participate in automatic file transfers.
+func (b *Bot) transferFolder(id int64, mode string) string {
+	account := id
+	if id < 0 && b.cfg != nil && -id == b.cfg.TelegramAdminID && mode == "control" {
+		account = -id
+	} else if id <= 0 || (mode != "desk1" && mode != "desk2") {
+		return ""
+	}
+	label := "user"
+	if u := b.auth.GetUser(account); u != nil && folderName.MatchString(u.Username) {
+		label = u.Username
+	}
+	return label + "-" + strconv.FormatInt(account, 10)
+}
+
+// Accept only a stream of file bytes, never a request to read a supplied path.
+// Profile assignment is written once by the gateway and cannot be changed by JS.
+func uploadLine(raw []byte) []byte {
+	if !strings.HasPrefix(string(raw), "clip:{") || len(raw) > 67000 {
+		return nil
+	}
+	var op struct {
+		F    string
+		Name string
+		Size int64
+		Data string
+	}
+	if json.Unmarshal(raw[5:], &op) != nil {
+		return nil
+	}
+	var frame map[string]any
+	switch op.F {
+	case "start":
+		if op.Name == "" || len(op.Name) > 210 || op.Size < 0 || op.Size > 32<<20 || strings.HasPrefix(op.Name, ".") || strings.ContainsAny(op.Name, "/\\\x00") {
+			return nil
+		}
+		frame = map[string]any{"f": "start", "name": op.Name, "size": op.Size}
+	case "chunk":
+		if len(op.Data) == 0 || len(op.Data) > 65536 {
+			return nil
+		}
+		frame = map[string]any{"f": "chunk", "data": op.Data}
+	case "end", "abort":
+		frame = map[string]any{"f": op.F}
+	default:
+		return nil
+	}
+	out, _ := json.Marshal(frame)
+	return append(out, '\n')
+}
+
+func openClip(ctx context.Context, executable, command, folder string, write func(int, []byte) error) io.WriteCloser {
 	if command == "" {
 		return nil
 	}
@@ -186,6 +240,12 @@ func openClip(ctx context.Context, executable, command string, write func(int, [
 			write(websocket.TextMessage, []byte("clip:offline"))
 		}
 	}()
+	if folder != "" {
+		if err := json.NewEncoder(in).Encode(map[string]string{"f": "profile", "name": folder}); err != nil {
+			in.Close()
+			return nil
+		}
+	}
 	return in
 }
 

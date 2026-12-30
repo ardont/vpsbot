@@ -511,6 +511,7 @@ func (b *Bot) serveGuest(w http.ResponseWriter, r *http.Request, origin, executa
 	log.Printf("[Desktop] start user=%d mode=%s", id, mode)
 	go func() {
 		defer stdin.Close()
+		folder := b.transferFolder(id, mode)
 		var clipboard io.WriteCloser
 		defer func() {
 			if clipboard != nil {
@@ -522,11 +523,14 @@ func (b *Bot) serveGuest(w http.ResponseWriter, r *http.Request, origin, executa
 			if err == nil && kind == websocket.TextMessage {
 				input, readErr := io.ReadAll(r)
 				line := clipLine(input)
+				if line == nil && folder != "" {
+					line = uploadLine(input)
+				}
 				if readErr != nil || line == nil || mode == "view" {
 					break
 				}
 				if clipboard == nil {
-					clipboard = openClip(ctx, executable, b.desktops.clipCommand(id, ctx), write)
+					clipboard = openClip(ctx, executable, b.desktops.clipCommand(id, ctx), folder, write)
 				}
 				if clipboard == nil {
 					write(websocket.TextMessage, []byte("clip:offline"))

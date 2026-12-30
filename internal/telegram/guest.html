@@ -29,11 +29,23 @@ button:focus-visible{outline:3px solid white;outline-offset:4px}
 #verify{display:block;color:var(--mint);font-size:clamp(34px,8vw,48px);font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:.18em;margin:12px auto}
 #telegram{display:inline-block;margin:1rem 0;color:var(--mint)}
 #clip,#images,#quality{background:#20364a;color:#def5ff;border:1px solid #ffffff24;padding:8px 12px;font:600 14px system-ui;border-radius:10px;text-decoration:none}
-#transfer{color:#f5fbff;background:#122536;border:1px solid #395568;border-radius:18px;padding:20px;max-width:min(94vw,480px)}
+#transfer{color:#f5fbff;background:#122536;border:1px solid #395568;border-radius:18px;padding:20px;width:min(94vw,510px);max-height:92dvh;overflow:auto}
 #transfer::backdrop{background:#030912aa}
 #transfer textarea{border:1px solid #577287;border-radius:10px;background:#081624;color:white;width:100%;margin:12px auto;padding:10px;font:16px system-ui}
 #transfer button{font-size:14px;padding:10px;margin-bottom:6px}
 #transfer .secondary{background:#284156;color:#eff8ff}
+#transfer #cliptitle{display:block;font-size:21px;letter-spacing:-.02em;margin-bottom:12px}
+#transfer #back{float:right;padding:8px 12px}
+#transfer p{max-width:none}
+#transfer button{border-radius:9px}
+#transfer textarea{display:block}
+#transfer small{margin:2px 0 6px}
+#transfer #fileStatus:not(:empty){margin-top:7px}
+#filePane{margin:12px 0 16px;padding-bottom:12px;border-bottom:1px solid #ffffff20}
+#filePane small,#fileStatus{display:block;color:#a8bed2;font-size:13px;overflow-wrap:anywhere}
+#filePane #folder{color:#92efd7;background:#0a1a29;padding:8px 12px;border-radius:8px;font-size:14px;overflow-wrap:anywhere}
+.download{display:block;color:#91e7cf;overflow-wrap:anywhere;margin:7px 0}
+#transfer button{overflow-wrap:anywhere;max-width:100%}
 #transfer p{margin:8px 0;font-size:14px}
 #toast{position:fixed;bottom:15px;left:50%;transform:translateX(-50%);background:#123548;color:white;border:1px solid #496375;border-radius:12px;padding:8px 16px;z-index:5;pointer-events:none}
 header.live{padding:7px 12px;gap:8px;flex-wrap:wrap}
@@ -73,11 +85,23 @@ header.live{padding:7px 12px;gap:8px;flex-wrap:wrap}
 <div hidden id="desk"></div>
 <div role="status" id="toast" hidden></div>
 <dialog id="transfer" aria-labelledby="cliptitle">
-<strong id="cliptitle">Буфер обмена · текст</strong>
-<p>Скопируйте текст на столе и нажмите «С машины». Чтобы отправить текст, вставьте его в поле и нажмите «На машину».</p>
-<textarea rows="5" spellcheck="false" id="value" aria-label="Текст для переноса" placeholder="Текст до 256 КБ"></textarea>
+<button id="back" class="secondary">К столу ↗</button><strong id="cliptitle">Буфер обмена</strong>
+<section id="filePane" hidden>
+<strong>Файлы</strong>
+<p>Перетащите файлы на экран или вставьте через Ctrl+V. Папка на машине</p>
+<p id="folder"></p>
+<input id="pickFiles" type="file" multiple hidden>
+<button id="choose">Выбрать файлы</button> <button id="getFiles" class="secondary">С машины</button>
+<small>До 16 файлов за раз · до 32 МБ каждый</small>
+<p>Для скачивания нажмите Ctrl+C на удалённом столе. После копирования мышью нажмите «С машины».</p>
+<button id="dest" class="secondary" hidden>Выбрать папку на устройстве</button>
+<div role="status" id="fileStatus"></div><div id="downloads"></div>
+</section>
+<strong>Текст</strong>
+<p>Вставьте текст для отправки или получите его со стола.</p>
+<textarea rows="3" spellcheck="false" id="value" aria-label="Текст для переноса" placeholder="Текст до 256 КБ"></textarea>
 <button id="pull">С машины</button> <button id="push">На машину</button> <button id="copy" class="secondary">Копировать себе</button>
-<p id="status" role="status"></p><button id="back" class="secondary">Вернуться к столу</button>
+<p id="status" role="status"></p>
 </dialog>
 <script type="module">
 const el=id=>document.getElementById(id)
@@ -104,6 +128,143 @@ const toast=t=>{
  clearTimeout(notice)
  notice=setTimeout(()=>el('toast').hidden=true,3400)
 }
+function attachFiles(sock,signal,send,read,justCopied){
+ const pane=el('filePane'), status=el('fileStatus'), picker=el('pickFiles'), list=el('downloads')
+ const limit=32*1024*1024
+ let folder='', target=null, receive=null, busy=false, acknowledgements=0
+ const paths=new Map()
+ const good=name=>typeof name==='string' && name.trim()===name && name!=='' && !name.startsWith('.') && !/[\\/:*?"<>|\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(name) && new TextEncoder().encode(name).length<=210
+ const say=message=>{status.textContent=message;if(!dialog.open)toast(message)}
+ const error=message=>{say(message);if(!dialog.open)dialog.showModal()}
+ const percent=(n,total)=>Math.round(n*100/Math.max(1,total))+'%'
+ const frame=obj=>send(JSON.stringify(obj))
+ const upload=async batch=>{
+  if(!folder||signal.aborted)return
+  if(busy)return say('Дождитесь окончания отправки')
+  if(!batch.length||batch.length>16)return error('Выберите от 1 до 16 файлов.')
+  if(batch.some(file=>!good(file.name)||file.size>limit))return error('Проверьте имена файлов и размер до 32 МБ каждый.')
+  busy=true
+  try{
+   for(const file of batch){
+    frame({f:'start',name:file.name,size:file.size})
+    for(let n=0;n<file.size;n+=49152){
+     while(sock.bufferedAmount>300000&&!signal.aborted)await new Promise(r=>setTimeout(r,35))
+     if(signal.aborted)return
+     const bytes=new Uint8Array(await file.slice(n,n+49152).arrayBuffer())
+     let binary=''
+     for(let pos=0;pos<bytes.length;pos+=8192)binary+=String.fromCharCode(...bytes.subarray(pos,pos+8192))
+     frame({f:'chunk',data:btoa(binary)})
+     status.textContent='На машину · '+file.name+' · '+percent(n+bytes.length,file.size)
+    }
+    acknowledgements++
+    frame({f:'end'})
+   }
+   if(acknowledgements)say('Ожидаем сохранения на машине…')
+  }catch{frame({f:'abort'});error('Не удалось прочитать файл. Выберите его ещё раз.')}
+  finally{busy=false}
+ }
+ const fallback=(blob,name)=>{
+  const a=document.createElement('a')
+  a.href=URL.createObjectURL(blob)
+  a.download=name
+  a.textContent='Скачать · '+name
+  a.className='download'
+  list.prepend(a)
+  paths.set(a,a.href)
+  if(paths.size>8){
+   const old=paths.keys().next().value
+   URL.revokeObjectURL(paths.get(old));paths.delete(old);old.remove()
+  }
+  a.click()
+  say('Если загрузка не началась, нажмите «Скачать» в буфере.')
+ }
+ const save=async transfer=>{
+  const blob=new Blob(transfer.chunks,{type:'application/octet-stream'})
+  const name=transfer.name
+  if(target){
+   try{
+    const parts=name.match(/^(.*?)(\.[^.]+)?$/u)
+    for(let i=0;i<1000;i++){
+     if(signal.aborted)return
+     const candidate=i?parts[1]+' ('+i+')'+(parts[2]||''):name
+     try{await target.getFileHandle(candidate);continue}catch(e){if(e.name!=='NotFoundError')throw e}
+     const file=await target.getFileHandle(candidate,{create:true})
+     const writable=await file.createWritable()
+     try{await writable.write(blob);await writable.close()}catch(e){await writable.abort().catch(()=>{});throw e}
+     say('Сохранено · '+folder+' / '+candidate)
+     return
+    }
+   }catch{target=null;el('dest').textContent='Выбрать папку на устройстве'}
+  }
+  if(!signal.aborted)fallback(blob,name)
+ }
+ let saving=Promise.resolve()
+ el('dest').hidden=!window.showDirectoryPicker
+ el('dest').onclick=async()=>{
+  try{
+   const root=await window.showDirectoryPicker({mode:'readwrite',id:'karita-files'})
+   const dir=await root.getDirectoryHandle('Карита',{create:true})
+   target=await dir.getDirectoryHandle(folder,{create:true})
+   el('dest').textContent='Папка · '+root.name+' / Карита / '+folder
+   say('Следующие файлы со стола сохранятся в этой папке.')
+  }catch(e){if(e.name!=='AbortError')say('Нет доступа к папке. Используем загрузки браузера.')}
+ }
+ el('choose').onclick=()=>picker.click()
+ picker.onchange=()=>{upload(Array.from(picker.files));picker.value=''}
+ el('getFiles').onclick=()=>{status.textContent='';read()}
+ window.addEventListener('paste',e=>{
+  if(!folder||!e.clipboardData?.files.length)return
+  e.preventDefault();e.stopImmediatePropagation()
+  upload(Array.from(e.clipboardData.files))
+ },{capture:true,signal})
+ window.addEventListener('dragover',e=>{if(folder&&e.dataTransfer.types.includes('Files'))e.preventDefault()},{signal})
+ window.addEventListener('drop',e=>{
+  if(!folder||!e.dataTransfer.files.length)return
+  e.preventDefault()
+  upload(Array.from(e.dataTransfer.files))
+ },{signal})
+ signal.addEventListener('abort',()=>{
+  pane.hidden=true;receive=target=null;folder=''
+  for(const url of paths.values())URL.revokeObjectURL(url)
+  paths.clear();list.replaceChildren()
+ })
+ return {
+  enabled:()=>!!folder,
+  event:msg=>{
+   if(msg.f==='ready'&&/^[a-zA-Z0-9_-]{1,70}$/.test(msg.name)){
+    folder=msg.name
+    pane.hidden=false
+    el('folder').textContent='Рабочий стол / Карита / '+folder
+    el('cliptitle').textContent='Буфер обмена'
+    el('clip').textContent='Буфер и файлы'
+    status.textContent=window.showDirectoryPicker?'Для автоматического сохранения выберите папку на устройстве.':'Файлы с машины попадают в загрузки браузера.'
+    return
+   }
+   if(msg.f==='error'){acknowledgements=0;receive=null;error(msg.message);return}
+   if(!folder)return
+   if(msg.f==='offer'){
+    if((justCopied()||target&&document.hasFocus())&&!dialog.open)read()
+    else say('Файл в буфере · нажмите «С машины»')
+   }else if(msg.f==='saved'){
+    acknowledgements=Math.max(0,acknowledgements-1)
+    say('На машине · '+folder+' / '+msg.name)
+   }else if(msg.f==='start' && good(msg.name)&&Number.isSafeInteger(msg.size)&&msg.size>=0&&msg.size<=limit){
+    receive={name:msg.name,size:msg.size,chunks:[],bytes:0}
+   }else if(msg.f==='chunk'&&receive){
+    const bytes=Uint8Array.from(atob(msg.data),c=>c.charCodeAt(0))
+    receive.bytes+=bytes.length
+    if(receive.bytes>receive.size){receive=null;return}
+    receive.chunks.push(bytes)
+    status.textContent='С машины · '+receive.name+' · '+percent(receive.bytes,receive.size)
+   }else if(msg.f==='abort'){receive=null}
+   else if(msg.f==='end'&&receive){
+    const done=receive
+    receive=null
+    if(done.bytes===done.size)saving=saving.then(()=>save(done)).catch(()=>error('Выберите другую папку.'))
+   }
+  }
+ }
+}
 function attachClipboard(rfb,sock,signal){
  const value=el('value'), status=el('status')
  let paste=false, shiftPaste=false, copyUntil=0, fetching=false, manual=false
@@ -119,6 +280,7 @@ function attachClipboard(rfb,sock,signal){
   status.textContent='Передаём…'
  }
  const pull=()=>{fetching=true;status.textContent='Читаем буфер…';send('null')}
+ const files=attachFiles(sock,signal,send,pull,()=>Date.now()<copyUntil)
  const copy=async text=>{
   if(!text)return panel('В буфере нет текста.')
   try{await navigator.clipboard.writeText(text);toast('Скопировано на устройство');status.textContent='Скопировано на устройство'}
@@ -137,6 +299,11 @@ function attachClipboard(rfb,sock,signal){
   const msg=e.data.slice(5)
   if(msg==='offline'){paste=fetching=false;toast('Буфер недоступен. Повторите попытку.');status.textContent='Не удалось подключить буфер.';return}
   const text=JSON.parse(msg)
+  if(text&&typeof text==='object'){
+   if(['error','start','saved'].includes(text.f)){fetching=false;status.textContent=''}
+   files.event(text)
+   return
+  }
   if(text===true){
    if(paste){
     rfb.sendKey(0xffe3,'ControlLeft',true)
@@ -146,7 +313,7 @@ function attachClipboard(rfb,sock,signal){
     rfb.sendKey(0xffe3,'ControlLeft',false)
    }else{manual=true;toast('Текст на машине · Ctrl+V');status.textContent='Вернитесь к столу и нажмите Ctrl+V.'}
    paste=false
-  }else if(fetching){fetching=false;value.value=text||'';status.textContent=text?'Нажмите «Копировать себе».':'На машине нет текста до 256 КБ.'}
+  }else if(fetching){fetching=false;if(!text&&!el('filePane').hidden)el('fileStatus').textContent='Скопируйте файл или изображение на столе и повторите.';value.value=text||'';status.textContent=text?'Нажмите «Копировать себе».':'Не найдено текста или доступных файлов. Скопируйте ещё раз.'}
   else if(text && Date.now()<copyUntil && document.hasFocus()){copyUntil=0;copy(text)}
  },{capture:true,signal})
  send('watch')
@@ -156,6 +323,18 @@ function attachClipboard(rfb,sock,signal){
   if(e.code!=='KeyV')return
   if(manual){manual=false;return}
   e.stopImmediatePropagation()
+  if(files.enabled()){
+   const handler=event=>{
+    window.removeEventListener('paste',handler,true)
+    if(event.clipboardData?.files.length)return
+    event.preventDefault()
+    if(!signal.aborted)push(event.clipboardData?.getData('text/plain'),true)
+   }
+   shiftPaste=e.shiftKey
+   window.addEventListener('paste',handler,{capture:true,once:true,signal})
+   setTimeout(()=>window.removeEventListener('paste',handler,true),400)
+   return
+  }
   e.preventDefault()
   if(e.repeat||paste)return
   shiftPaste=e.shiftKey

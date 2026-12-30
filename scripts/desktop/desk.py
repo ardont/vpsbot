@@ -39,17 +39,36 @@ def stop(child):
             child.wait()
 
 
-def shortcut(binary):
+def shortcuts(base):
     root = Path.home() / "Desktop"
     root.mkdir(exist_ok=True)
-    file = root / "Karita-Codex.desktop"
-    if file.exists() or file.is_symlink():
-        return
-    with file.open("x") as f:
-        f.write("[Desktop Entry]\nType=Application\nName=Codex CLI\n"
-                "Icon=utilities-terminal\nTerminal=false\n"
-                f"Exec=xfce4-terminal --hold --title=Codex -x {binary}\n")
-    file.chmod(0o700)
+    env = "env LANG=ru_RU.UTF-8 LC_ALL=ru_RU.UTF-8 LANGUAGE=ru:en"
+    gui = base / "app/usr/lib/chatgpt/ChatGPT"
+    icons = [
+        ("Karita-Codex", "Codex CLI · Терминал", "utilities-terminal",
+         f"{env} xfce4-terminal --disable-server --hold --title=Codex -x {base}/codex-cli/bin/codex"),
+        ("Karita-Files", "Мои файлы", "folder", f"{env} thunar {root}/Карита"),
+    ]
+    (root / "Карита").mkdir(mode=0o700, exist_ok=True)
+    if gui.is_file():
+        icons.append(("Karita-ChatGPT", "ChatGPT · Codex", base / "app/usr/share/pixmaps/chatgpt.png",
+                      f"{env} {gui} --lang=ru"))
+    for stem, label, icon, cmd in icons:
+        file = root / (stem + ".desktop")
+        if file.is_symlink():
+            continue
+        if file.exists():
+            if stem != "Karita-Codex" or not file.is_file() or file.stat().st_size > 512:
+                continue
+            old = f"Exec=xfce4-terminal --hold --title=Codex -x {base}/codex-cli/bin/codex"
+            if old not in file.read_text(errors="replace").splitlines():
+                continue
+        tmp = root / ("." + os.urandom(10).hex())
+        with tmp.open("x") as f:
+            f.write(f"[Desktop Entry]\nType=Application\nName={label}\n"
+                    f"Icon={icon}\nTerminal=false\nExec={cmd}\n")
+        tmp.chmod(0o700)
+        tmp.replace(file)
 
 
 def inside():
@@ -74,7 +93,7 @@ def inside():
     sp.run(["xset", "s", "off"], stdin=NULL, check=True)
     sp.run(["setxkbmap", "-layout", "us,ru", "-option", "grp:alt_shift_toggle"], stdin=NULL, check=True)
     # Create shortcuts inside the namespace, never by following guest paths on the host.
-    shortcut(Path("/opt/codex-cli/bin/codex"))
+    shortcuts(Path("/opt"))
     desktop = sp.Popen(["dbus-run-session", "--", "xfce4-session"], stdin=NULL, stdout=NULL)
     listener.settimeout(1)
     viewer = clipboard = None
@@ -123,9 +142,12 @@ def serve(uid, seat, path):
             "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/sbin", "/sbin",
             "--ro-bind", "/usr", "/usr", "--ro-bind", str(BASE / "usr"), "/opt/rdp",
             "--ro-bind", str(BASE / "codex-cli"), "/opt/codex-cli",
+            "--ro-bind", str(BASE / "file_transfer.py"), "/opt/file_transfer.py",
             "--ro-bind", str(BASE / "clipboard.py"), "/opt/clipboard.py",
             "--ro-bind", str(Path(__file__).resolve()), "/opt/desk.py",
             "--bind", str(home), "/home/desk", "--chdir", "/home/desk"]
+    if (BASE / "app/usr/lib/chatgpt/ChatGPT").is_file():
+        opts += ["--ro-bind", str(BASE / "app"), "/opt/app"]
     for entry in ("alternatives", "fonts", "gtk-3.0", "xdg", "ld.so.cache", "dbus-1",
                   "os-release", "ssl/certs", "X11", "inputrc", "bash.bashrc", "mime.types",
                   "nsswitch.conf", "chromium", "localtime", "magic", "magic.mime"):
@@ -135,7 +157,8 @@ def serve(uid, seat, path):
     for name in ("passwd", "group", "hosts", "machine-id"):
         opts += ["--ro-bind", str(STATE / name), "/etc/" + name]
     for key, value in dict(USER="desk", LOGNAME="desk", HOME="/home/desk", SHELL="/bin/bash",
-                           LANG="ru_RU.UTF-8", PATH="/opt/codex-cli/bin:/usr/local/bin:/usr/bin:/bin", TZ="Europe/Moscow",
+                           LANG="ru_RU.UTF-8", LC_ALL="ru_RU.UTF-8", LANGUAGE="ru:en",
+                           PATH="/opt/codex-cli/bin:/usr/local/bin:/usr/bin:/bin", TZ="Europe/Moscow",
                            DISPLAY=":8" + seat, XAUTHORITY="/run/authority",
                            XDG_RUNTIME_DIR="/run/user", XDG_CURRENT_DESKTOP="XFCE",
                            XDG_SESSION_TYPE="x11").items():
@@ -187,7 +210,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     if sys.argv[1:] == ["setup"]:
         setup()
-        shortcut(BASE / "codex-cli/bin/codex")
+        shortcuts(BASE)
     elif sys.argv[1:] == ["inside"]:
         inside()
     elif len(sys.argv) in (3, 5) and re.fullmatch("[a-f0-9]{48}", sys.argv[2]):
