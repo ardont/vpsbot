@@ -28,6 +28,9 @@ func durationLabel(value time.Duration) string {
 	return fmt.Sprintf("%d мин", mins)
 }
 func modeLabel(mode string) string {
+	if mode == "desk1" || mode == "desk2" {
+		return "Пространство " + mode[4:]
+	}
 	if mode == "desk" {
 		return "Личный стол"
 	}
@@ -205,11 +208,12 @@ func (b *Bot) guestPanel(id int64, mid int) {
 		names[u.ID] = userLabel(u)
 	}
 	rows, active, pending, reserved := d.sessionRows(id, names)
-	text := fmt.Sprintf("<b>Рабочие столы</b>   ·   свободно %d из 2\n\nПодключено  <b>%d</b>     Могут войти  <b>%d</b>\n\n<b>Для параллельной работы</b> выберите участника → «Личный стол». У каждого свои окна и мышь.\n\n<b>Общий экран</b> и прямые ссылки показывают ваш рабочий стол. Управление даёт доступ к файлам машины, включая папки участников.", 2-reserved, active, pending)
+	text := fmt.Sprintf("<b>Рабочие столы</b>   ·   свободно %d из 2\n\nПодключено  <b>%d</b>     Могут войти  <b>%d</b>\n\n<b>Для параллельной работы</b> выберите участника и пространство 1 или 2. Папка с файлами закреплена за человеком. Для входа нужен код в Telegram.\n\n<b>Общий экран</b> и прямые ссылки показывают ваш рабочий стол. Управление даёт доступ к файлам машины, включая папки участников.", 2-reserved, active, pending)
 	if active+pending > 0 {
 		text += "\n\nНажмите на запись, чтобы продлить или отозвать доступ. Время по Москве."
 	}
-	rows = append(rows, row(btn("🖥 Открыть самому", "k:self")), row(btn("👥 Выдать доступ участнику", "k:people")), row(btn("Ссылка · просмотр", "k:linkview"), btn("Ссылка · управление", "k:linkcontrol")), row(btn("Длительность  ·  "+durationLabel(d.defaultTime()), "k:default")), row(btn("Проверить машину", "k:probe"), btn("↻ Обновить", "k:guests")))
+	rows = append(rows, row(btn("🖥 Мой экран", "k:self"), btn("🎨 ChatGPT", "st_gpt_image")))
+	rows = append(rows, row(btn("👥 Выдать доступ участнику", "k:people")), row(btn("Ссылка · просмотр", "k:linkview"), btn("Ссылка · управление", "k:linkcontrol")), row(btn("Длительность  ·  "+durationLabel(d.defaultTime()), "k:default")), row(btn("Проверить машину", "k:probe"), btn("↻ Обновить", "k:guests")))
 	if active+pending > 0 {
 		rows = append(rows, row(btn("Закрыть доступ всем", "k:close")))
 	}
@@ -283,12 +287,12 @@ func (b *Bot) askGuest(id int64, mid int, target int64, mode string, duration ti
 }
 
 func (b *Bot) askAccess(id int64, mid int, target int64, mode string, duration time.Duration, repeat bool) {
-	if duration < time.Minute || duration > maxSession || target <= 0 || (mode != "view" && mode != "control" && !(mode == "desk" && repeat)) || (repeat && target == id) {
+	if duration < time.Minute || duration > maxSession || target <= 0 || (mode != "view" && mode != "control" && !(isDesk(mode) && repeat)) || (repeat && target == id) {
 		return
 	}
 	who := fmt.Sprintf("Участник  <code>%d</code>", target)
 	if target == id {
-		who = "Прямая ссылка · её может открыть первый получатель."
+		who = "Прямая ссылка · вы подтверждаете вход гостя числом в личном чате с Каритой."
 	}
 	kind, option, how := "timed", "duration", "Один вход в течение 5 минут. Таймер сеанса пойдёт с подключения."
 	if repeat {
@@ -301,7 +305,7 @@ func (b *Bot) askAccess(id int64, mid int, target int64, mode string, duration t
 	}
 	text := fmt.Sprintf("<b>%s  ·  %s</b>\n%s\n\n%s\n\n%s\n\nНовый доступ заменит предыдущий для этого получателя.", modeLabel(mode), durationLabel(duration), who, screenWarning(mode), how)
 	var rows []buttons
-	if target != id && mode != "desk" {
+	if target != id && !isDesk(mode) {
 		suffix := fmt.Sprintf(":%d:%s:%d", target, mode, minutes)
 		rows = append(rows, row(btn(mark(!repeat)+"Один вход", "k:duration"+suffix), btn(mark(repeat)+"Входить повторно", "k:pass"+suffix)))
 	}

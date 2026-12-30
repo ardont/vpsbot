@@ -37,6 +37,7 @@ var guestHTML []byte
 type desktopGrant struct {
 	mode, token, revision string
 	seat                  int
+	login                 *loginChallenge
 	desk                  *deskServer
 	expiry                *time.Timer
 	duration              time.Duration
@@ -86,7 +87,7 @@ func (d *desktopAccess) inviteFor(id int64, mode string, duration time.Duration)
 func (d *desktopAccess) issue(id int64, mode string, duration time.Duration, repeat bool) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if duration < time.Minute || duration > maxSession || d.origin == "" || id <= 0 || (mode != "view" && mode != "control" && !(mode == "desk" && repeat)) {
+	if duration < time.Minute || duration > maxSession || d.origin == "" || id <= 0 || (mode != "view" && mode != "control" && !(isDesk(mode) && repeat)) {
 		return false
 	}
 	rev := newSecret()
@@ -94,8 +95,9 @@ func (d *desktopAccess) issue(id int64, mode string, duration time.Duration, rep
 		return false
 	}
 	seat := 0
-	if mode == "desk" {
-		seat = d.freeSeat(id)
+	if isDesk(mode) {
+		seat = d.freeSeat(id, mode)
+		mode = "desk"
 		if seat == 0 {
 			return false
 		}
@@ -219,11 +221,11 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 		case "me":
 			b.ownerLink(id)
 			return
-		case "desk":
+		case "desk", "desk1", "desk2":
 			if len(args) == 3 {
 				target, err := strconv.ParseInt(args[1], 10, 64)
 				if err == nil && target > 0 && target != id && b.studioCanUse(target) && parseMinutes(args[2]) > 0 {
-					b.askAccess(id, 0, target, "desk", parseMinutes(args[2]), true)
+					b.askAccess(id, 0, target, args[0], parseMinutes(args[2]), true)
 					return
 				}
 			}
@@ -286,7 +288,7 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 			b.sendText(id, "Не удалось создать ссылку.")
 			return
 		}
-		msg := tgbotapi.NewMessage(id, fmt.Sprintf("Общий экран · %s. Передайте только одному доверенному человеку. Вход в течение 5 минут, сеанс %s. В режиме control доступны терминал и файлы. Отозвать — /rdp revoke %d\n%s", modeLabel(mode), durationLabel(duration), id, link))
+		msg := tgbotapi.NewMessage(id, fmt.Sprintf("Общий экран · %s. Гость сообщит вам число со страницы. Отправьте его Карите, только если ожидаете этого гостя. Вход в течение 5 минут, сеанс %s. В режиме control доступны терминал и файлы. Отозвать — /rdp revoke %d\n%s", modeLabel(mode), durationLabel(duration), id, link))
 		msg.DisableWebPagePreview = true
 		msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(row(tgbotapi.NewInlineKeyboardButtonURL("Открыть рабочий стол", link)))
 		if _, err := b.api.Send(msg); err != nil {
@@ -320,7 +322,7 @@ func (b *Bot) desktopCommand(id int64, owner bool, args []string) {
 		b.memberLink(id, "")
 		return
 	}
-	b.sendText(id, "<b>Общий рабочий стол</b>\nГость увидит ваши открытые окна. Управление даёт доступ к файлам и терминалу agent. Выдавайте его только доверенным людям.\n\n<code>/rdp me</code> — открыть самому\n<code>/rdp desk ID 60</code> — отдельный стол на час\n<code>/rdp pass view ID 60</code> — повторные входы на час\n<code>/rdp view ID</code> — просмотр\n<code>/rdp control ID</code> — управление\n<code>/rdp link view</code> или <code>/rdp link control</code> — одноразовая ссылка для передачи гостю\n<code>/rdp revoke ID</code> — закрыть доступ\n<code>/rdp link view 60</code> — просмотр на час\n<code>/rdp default 60</code> — время новых подключений\n<code>/rdp extend ID 30</code> — добавить 30 минут\n<code>/rdp list</code> — состояние\n<code>/rdp close</code> — закрыть всем\n\n"+d.list())
+	b.sendText(id, "<b>Рабочие столы</b>\nГость увидит ваши открытые окна. Управление даёт доступ к файлам и терминалу agent. Выдавайте его только доверенным людям.\n\n<code>/rdp me</code> — открыть самому\n<code>/rdp desk ID 60</code> — отдельный стол на час\n<code>/rdp pass view ID 60</code> — повторные входы на час\n<code>/rdp view ID</code> — просмотр\n<code>/rdp control ID</code> — управление\n<code>/rdp link view</code> или <code>/rdp link control</code> — одноразовая ссылка для передачи гостю\n<code>/rdp revoke ID</code> — закрыть доступ\n<code>/rdp link view 60</code> — просмотр на час\n<code>/rdp default 60</code> — время новых подключений\n<code>/rdp extend ID 30</code> — добавить 30 минут\n<code>/rdp list</code> — состояние\n<code>/rdp close</code> — закрыть всем\n\n"+d.list())
 }
 
 func (b *Bot) startDesktop(ctx context.Context) {
@@ -436,6 +438,11 @@ func (b *Bot) serveGuest(w http.ResponseWriter, r *http.Request, origin, executa
 		reject(4001, "invalid")
 		return
 	}
+	if !b.verifySocket(ws, id, account, ctx) {
+		b.desktops.finish(id, ctx)
+		reject(4004, "unconfirmed")
+		return
+	}
 	ws.SetReadLimit(1 << 20)
 	ws.SetReadDeadline(time.Time{})
 	offline := func() {
@@ -504,8 +511,34 @@ func (b *Bot) serveGuest(w http.ResponseWriter, r *http.Request, origin, executa
 	log.Printf("[Desktop] start user=%d mode=%s", id, mode)
 	go func() {
 		defer stdin.Close()
+		var clipboard io.WriteCloser
+		defer func() {
+			if clipboard != nil {
+				clipboard.Close()
+			}
+		}()
 		for {
 			kind, r, err := ws.NextReader()
+			if err == nil && kind == websocket.TextMessage {
+				input, readErr := io.ReadAll(r)
+				line := clipLine(input)
+				if readErr != nil || line == nil || mode == "view" {
+					break
+				}
+				if clipboard == nil {
+					clipboard = openClip(ctx, executable, b.desktops.clipCommand(id, ctx), write)
+				}
+				if clipboard == nil {
+					write(websocket.TextMessage, []byte("clip:offline"))
+					continue
+				}
+				if _, err = clipboard.Write(line); err != nil {
+					clipboard.Close()
+					clipboard = nil
+					write(websocket.TextMessage, []byte("clip:offline"))
+				}
+				continue
+			}
 			if err != nil || kind != websocket.BinaryMessage {
 				break
 			}
@@ -535,7 +568,7 @@ func (d *desktopAccess) finish(id int64, ctx context.Context) {
 	defer d.mu.Unlock()
 	if g := d.grants[id]; g != nil && g.ctx == ctx && g.cancel != nil {
 		g.cancel()
-		g.ctx, g.cancel = nil, nil
+		g.ctx, g.cancel, g.login = nil, nil, nil
 		if (!g.repeat && g.token == "") || !time.Now().Before(g.until) {
 			g.close()
 			delete(d.grants, id)

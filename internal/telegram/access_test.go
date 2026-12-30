@@ -191,6 +191,7 @@ func TestGuestGatewayLive(t *testing.T) {
 		link, _ := b.desktops.link(1)
 		token := strings.Split(link, "#")[1]
 		ws := dial(token)
+		approveLogin(t, b, ws, 1)
 		defer ws.Close()
 		if _, v, err := ws.ReadMessage(); err != nil || string(v) != mode {
 			t.Fatal("mode", err)

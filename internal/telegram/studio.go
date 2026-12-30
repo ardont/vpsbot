@@ -193,6 +193,19 @@ func (b *Bot) studioModelLabel(model string) string {
 	return "OpenAI (" + imageModel() + ")"
 }
 
+func (b *Bot) askGPTImage(chat, id int64) {
+	if !b.studioCanUse(id) || !b.toolAllowed(chat, id, "st_img") {
+		b.sendText(chat, closedText)
+		return
+	}
+	provider, _, err := b.pickStudioProvider(id, studioModelOpenAI)
+	if err != nil {
+		b.sendText(chat, err.Error())
+		return
+	}
+	b.promptUserInput(chat, id, "st_gpt", "🎨 <b>"+html.EscapeString(b.studioModelLabel(provider))+"</b>\nПришлите описание. Изображение появится здесь и в галерее Студии.")
+}
+
 func (b *Bot) showStudioHome(chatID, userID int64, editMsgID int) {
 	if !b.toolAllowed(chatID, userID, "st_home") {
 		b.sendText(chatID, closedText)
@@ -228,7 +241,11 @@ func (b *Bot) showStudioHome(chatID, userID int64, editMsgID int) {
 	rows := []buttons{}
 	if err == nil {
 		title += "\n" + html.EscapeString(b.studioModelLabel(provider))
-		rows = append(rows, row(btn("✦  Создать изображение", "st_ask_img")))
+		if provider == ownerImageProvider {
+			rows = append(rows, row(btn("✦  Создать в ChatGPT", "st_gpt_image")))
+		} else {
+			rows = append(rows, row(btn("✦  Создать изображение", "st_ask_img")))
+		}
 	} else if access == "off" {
 		title += "\nГенерация закрыта · /models"
 	} else {
@@ -383,6 +400,9 @@ func (b *Bot) handleStudioCallback(cb *tgbotapi.CallbackQuery, answerCb func(str
 		b.showStudioHome(chatID, userID, msgID)
 		return true
 
+	case data == "st_gpt_image":
+		answerCb("", false)
+		b.askGPTImage(chatID, userID)
 	case data == "st_ask_img":
 		answerCb("", false)
 		b.promptUserInput(chatID, userID, "st_img", "🎨 <b>Опишите картинку, которую нужно сгенерировать:</b>\n\n<i>Например: зимняя Казань на закате, парень на электросамокате на фоне мечети Кул-Шариф</i>")
@@ -594,6 +614,9 @@ func (b *Bot) processStudioPendingInput(msg *IncomingMessage, kind, text string)
 	chatID := msg.Chat.ID
 	userID := msg.From.ID
 	switch {
+	case kind == "st_gpt":
+		b.runStudioImageGenerate(chatID, userID, text, studioModelOpenAI, msg.MessageID)
+		return true
 	case kind == "st_img":
 		b.runStudioImageGenerate(chatID, userID, text, "", msg.MessageID)
 		return true

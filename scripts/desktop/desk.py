@@ -39,6 +39,19 @@ def stop(child):
             child.wait()
 
 
+def shortcut(binary):
+    root = Path.home() / "Desktop"
+    root.mkdir(exist_ok=True)
+    file = root / "Karita-Codex.desktop"
+    if file.exists() or file.is_symlink():
+        return
+    with file.open("x") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=Codex CLI\n"
+                "Icon=utilities-terminal\nTerminal=false\n"
+                f"Exec=xfce4-terminal --hold --title=Codex -x {binary}\n")
+    file.chmod(0o700)
+
+
 def inside():
     # The listening socket is inherited. No host paths for other seats are mounted.
     listener = socket.socket(fileno=0)
@@ -60,19 +73,35 @@ def inside():
         sys.exit("Display timeout")
     sp.run(["xset", "s", "off"], stdin=NULL, check=True)
     sp.run(["setxkbmap", "-layout", "us,ru", "-option", "grp:alt_shift_toggle"], stdin=NULL, check=True)
+    # Create shortcuts inside the namespace, never by following guest paths on the host.
+    shortcut(Path("/opt/codex-cli/bin/codex"))
     desktop = sp.Popen(["dbus-run-session", "--", "xfce4-session"], stdin=NULL, stdout=NULL)
     listener.settimeout(1)
-    viewer = None
+    viewer = clipboard = None
     while x.poll() is None and desktop.poll() is None:
         try:
             client, _ = listener.accept()
         except socket.timeout:
             continue
         with client:
+            client.settimeout(2)
+            try:
+                channel = client.recv(1)
+            except OSError:
+                continue
+            client.settimeout(None)
+            if channel == b"C":
+                if clipboard:
+                    stop(clipboard)
+                clipboard = sp.Popen(["/usr/bin/python3", "-I", "/opt/clipboard.py", "--remote"],
+                                     stdin=client, stdout=client, stderr=NULL)
+                continue
+            if channel != b"V":
+                continue
             if viewer:
                 stop(viewer)
             viewer = sp.Popen(["/opt/rdp/bin/x11vnc", "-inetd", "-nopw", "-once",
-                               "-noremote", "-noclipboard", "-quiet"], env=env,
+                               "-noremote", "-noclipboard", "-wait", "12", "-defer", "12", "-quiet"], env=env,
                               stdin=client, stdout=client, stderr=NULL)
 
 
@@ -93,6 +122,8 @@ def serve(uid, seat, path):
             "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/sbin", "/sbin",
             "--ro-bind", "/usr", "/usr", "--ro-bind", str(BASE / "usr"), "/opt/rdp",
+            "--ro-bind", str(BASE / "codex-cli"), "/opt/codex-cli",
+            "--ro-bind", str(BASE / "clipboard.py"), "/opt/clipboard.py",
             "--ro-bind", str(Path(__file__).resolve()), "/opt/desk.py",
             "--bind", str(home), "/home/desk", "--chdir", "/home/desk"]
     for entry in ("alternatives", "fonts", "gtk-3.0", "xdg", "ld.so.cache", "dbus-1",
@@ -104,7 +135,7 @@ def serve(uid, seat, path):
     for name in ("passwd", "group", "hosts", "machine-id"):
         opts += ["--ro-bind", str(STATE / name), "/etc/" + name]
     for key, value in dict(USER="desk", LOGNAME="desk", HOME="/home/desk", SHELL="/bin/bash",
-                           LANG="ru_RU.UTF-8", PATH="/usr/local/bin:/usr/bin:/bin", TZ="Europe/Moscow",
+                           LANG="ru_RU.UTF-8", PATH="/opt/codex-cli/bin:/usr/local/bin:/usr/bin:/bin", TZ="Europe/Moscow",
                            DISPLAY=":8" + seat, XAUTHORITY="/run/authority",
                            XDG_RUNTIME_DIR="/run/user", XDG_CURRENT_DESKTOP="XFCE",
                            XDG_SESSION_TYPE="x11").items():
@@ -127,7 +158,7 @@ def serve(uid, seat, path):
             path.unlink(missing_ok=True)
 
 
-def connect(path):
+def connect(path, channel):
     with socket.socket(socket.AF_UNIX) as sock, selectors.DefaultSelector() as selector:
         for _ in range(160):
             try:
@@ -137,6 +168,7 @@ def connect(path):
                 time.sleep(.1)
         else:
             sys.exit("Desk not ready")
+        sock.sendall(channel)
         selector.register(sock, selectors.EVENT_READ)
         selector.register(sys.stdin, selectors.EVENT_READ)
         while True:
@@ -155,14 +187,15 @@ if __name__ == "__main__":
     os.umask(0o077)
     if sys.argv[1:] == ["setup"]:
         setup()
+        shortcut(BASE / "codex-cli/bin/codex")
     elif sys.argv[1:] == ["inside"]:
         inside()
     elif len(sys.argv) in (3, 5) and re.fullmatch("[a-f0-9]{48}", sys.argv[2]):
         address = STATE / (sys.argv[2] + ".sock")
         if sys.argv[1] == "serve" and len(sys.argv) == 5:
             serve(sys.argv[3], sys.argv[4], address)
-        elif sys.argv[1] == "join" and len(sys.argv) == 3:
-            connect(address)
+        elif sys.argv[1] in ("join", "clip") and len(sys.argv) == 3:
+            connect(address, b"C" if sys.argv[1] == "clip" else b"V")
         else:
             sys.exit(64)
     else:

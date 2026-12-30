@@ -13,7 +13,7 @@ func moscowDeadline(t time.Time) string { return t.In(moscow).Format("02.01 в 1
 func (b *Bot) grantMember(owner, target int64, mode string, duration time.Duration, repeat bool) {
 	d := &b.desktops
 	if owner != b.cfg.TelegramAdminID || target == owner || !b.studioCanUse(target) || !d.issue(target, mode, duration, repeat) {
-		if mode == "desk" {
+		if isDesk(mode) {
 			b.sendText(owner, "Личный стол не выдан. Проверьте два места в /rdp и права участника. При занятых местах действующие сеансы продолжают работать.")
 			return
 		}
@@ -27,6 +27,7 @@ func (b *Bot) grantMember(owner, target int64, mode string, duration time.Durati
 		return
 	}
 	until, seat := g.until, g.seat
+	mode = g.mode
 	d.mu.Unlock()
 	summary := fmt.Sprintf("%s · один вход на %s. Войдите до %s.", modeLabel(mode), durationLabel(duration), moscowDeadline(until))
 	if repeat {
@@ -61,7 +62,7 @@ func (b *Bot) memberLink(id int64, replace string) {
 	}
 	if g.ctx != nil && g.repeat && replace == g.revision && replace != "" {
 		g.cancel()
-		g.ctx, g.cancel = nil, nil
+		g.ctx, g.cancel, g.login = nil, nil, nil
 	}
 	if g.ctx != nil {
 		var rows []buttons
@@ -90,7 +91,7 @@ func (b *Bot) memberLink(id int64, replace string) {
 		link = strings.Replace(link, "/#", "/#desk/", 1)
 		note = "У вас свои окна и мышь. Сохраняйте файлы в домашней папке."
 	}
-	text += "\n\nОткройте до " + moscowDeadline(limit) + ". " + note + " Не передавайте ссылку. Новая ссылка заменяет предыдущую."
+	text += "\n\nОткройте до " + moscowDeadline(limit) + ". " + note + " После открытия отправьте число со страницы Карите в этом чате. Новая ссылка заменяет предыдущую."
 	rows := []buttons{row(tg.NewInlineKeyboardButtonURL("Открыть рабочий стол  →", link)), row(btn("Получить новую ссылку", "rdp:new"))}
 	msg := tg.NewMessage(id, text)
 	msg.ReplyMarkup = tg.NewInlineKeyboardMarkup(rows...)
@@ -116,10 +117,13 @@ func (b *Bot) ownerLink(id int64) {
 		b.sendText(id, "Веб-вход недоступен. Проверьте /machine.")
 		return
 	}
-	if g := d.grants[slot]; g != nil && g.ctx != nil && time.Now().Before(g.until) {
+	if g := d.grants[slot]; g != nil && g.ctx != nil && g.token == "" && time.Now().Before(g.until) {
 		d.mu.Unlock()
 		b.sessionCard(id, 0, slot)
 		return
+	}
+	if old := d.grants[slot]; old != nil {
+		old.close()
 	}
 	d.grants[slot] = freshGrant("control", rev, duration, invitationTTL, false)
 	url, _ := d.linkLocked(slot)
@@ -128,5 +132,5 @@ func (b *Bot) ownerLink(id int64) {
 		b.sendText(id, "Не удалось создать ссылку. Попробуйте /rdp me.")
 		return
 	}
-	b.card(id, 0, "<b>Мой вход  ·  "+durationLabel(duration)+"</b>\n\nУправление общим экраном. Войдите в течение 5 минут. Не пересылайте эту кнопку.", row(tg.NewInlineKeyboardButtonURL("Открыть рабочий стол  →", url)), row(btn("Получить новую ссылку", "k:self")))
+	b.card(id, 0, "<b>Мой вход  ·  "+durationLabel(duration)+"</b>\n\nУправление общим экраном. В течение 5 минут откройте ссылку и отправьте число со страницы сюда. Никому не пересылайте кнопку.", row(tg.NewInlineKeyboardButtonURL("Открыть рабочий стол  →", url)), row(btn("Получить новую ссылку", "k:self")))
 }

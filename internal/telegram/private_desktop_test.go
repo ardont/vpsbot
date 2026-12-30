@@ -115,6 +115,7 @@ func TestPrivateDesksLive(t *testing.T) {
 		}
 		ws.SetReadDeadline(time.Now().Add(50 * time.Second))
 		ws.WriteMessage(websocket.TextMessage, []byte(strings.Split(link, "#")[1]))
+		approveLogin(t, b, ws, id)
 		for _, expected := range []string{fmt.Sprintf("desk%d", seat), "RFB 003.008\n"} {
 			if _, v, err := ws.ReadMessage(); err != nil || string(v) != expected {
 				ws.Close()

@@ -183,8 +183,20 @@ func (b *Bot) person(id int64, mid int, target int64) {
 			rows = append(rows, row(btn("Модели  ·  "+b.auth.ImageAccess(target), "k:models"+suffix)))
 		}
 		if b.studioCanUse(target) {
-			title += "\n\n<b>Рабочий стол</b>\nДля независимой работы выберите «Личный стол». Общий экран показывает окна владельца."
-			rows = append(rows, row(btn("🖥 Личный стол", "k:desk"+suffix)), row(btn("Общий · смотреть", "k:view"+suffix), btn("Общий · управлять", "k:control"+suffix)), row(btn("Закрыть доступ к экрану", "k:revoke"+suffix)))
+			title += "\n\n<b>Рабочий стол</b>\nВыберите свободное пространство. Один участник занимает одно место. Общий экран показывает окна владельца."
+			var seats buttons
+			b.desktops.mu.Lock()
+			for _, m := range []string{"desk1", "desk2"} {
+				label := modeLabel(m)
+				if b.desktops.freeSeat(target, m) == 0 {
+					label += " · занято"
+				} else if g := b.desktops.grants[target]; g != nil && g.seat == int(m[4]-'0') && time.Now().Before(g.until) {
+					label += " ✓"
+				}
+				seats = append(seats, btn(label, "k:"+m+suffix))
+			}
+			b.desktops.mu.Unlock()
+			rows = append(rows, seats, row(btn("Автовыбор свободного места", "k:desk"+suffix)), row(btn("Общий · смотреть", "k:view"+suffix), btn("Общий · управлять", "k:control"+suffix)), row(btn("Закрыть доступ к экрану", "k:revoke"+suffix)))
 		}
 		if u.Role == auth.RoleUser {
 			rows = append(rows, row(btn("Роль", "k:role"+suffix), btn("⏸ Пауза", "k:set"+suffix+":access:false")))
@@ -374,9 +386,16 @@ func (b *Bot) panelCallback(cb *tg.CallbackQuery, answer func(string, bool)) boo
 				}
 			}
 			b.person(id, mid, target)
-		case "desk":
+		case "desk", "desk1", "desk2":
+			b.desktops.mu.Lock()
+			available := b.desktops.freeSeat(target, op) != 0
+			b.desktops.mu.Unlock()
+			if !available {
+				b.sendText(id, "Место занято. Выберите другое пространство или продлите доступ в /rdp.")
+				return true
+			}
 			if b.studioCanUse(target) {
-				b.askAccess(id, mid, target, "desk", b.desktops.defaultTime(), true)
+				b.askAccess(id, mid, target, op, b.desktops.defaultTime(), true)
 			}
 		case "view", "control":
 			if b.studioCanUse(target) {
@@ -393,7 +412,7 @@ func (b *Bot) panelCallback(cb *tg.CallbackQuery, answer func(string, bool)) boo
 }
 
 func screenWarning(mode string) string {
-	if mode == "desk" {
+	if isDesk(mode) {
 		return "Свои окна, мышь и папка с файлами. Без интернета и доступа к основному экрану. Сохраните работу до конца срока."
 	}
 	if mode == "control" {

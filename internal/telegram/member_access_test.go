@@ -168,6 +168,9 @@ func TestDesktopOfflineRetry(t *testing.T) {
 			tok = strings.Repeat("x", 48)
 		}
 		ws := dial(tok)
+		if code == 4002 {
+			approveLogin(t, b, ws, 2)
+		}
 		_, _, err := ws.ReadMessage()
 		ws.Close()
 		if !websocket.IsCloseError(err, code) {
@@ -179,6 +182,7 @@ func TestDesktopOfflineRetry(t *testing.T) {
 	}
 	script("printf 'RFB 003.008\\n'; exec cat")
 	ws := dial(token)
+	approveLogin(t, b, ws, 2)
 	defer ws.Close()
 	for i, expected := range []string{"view", "RFB 003.008\n"} {
 		typ, data, err := ws.ReadMessage()
@@ -252,6 +256,11 @@ func TestRepeatedGuestAndOwnerLive(t *testing.T) {
 		}
 		ws.SetReadDeadline(time.Now().Add(50 * time.Second))
 		ws.WriteMessage(websocket.TextMessage, []byte(token))
+		if mode == "control" {
+			approveLogin(t, b, ws, 1)
+		} else {
+			approveLogin(t, b, ws, 2)
+		}
 		for _, expected := range []string{mode, "RFB 003.008\n"} {
 			if _, v, err := ws.ReadMessage(); err != nil || string(v) != expected {
 				ws.Close()

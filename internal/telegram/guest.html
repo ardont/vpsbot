@@ -2,7 +2,8 @@
 <html lang="ru">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Карита · Общий рабочий стол</title>
+<title>Карита · Рабочий стол</title>
+<link rel="modulepreload" href="/core/rfb.js">
 <style>
 *{box-sizing:border-box}
 :root{color-scheme:dark;font:16px/1.55 system-ui,sans-serif;--mint:#83efd0}
@@ -25,6 +26,18 @@ button:focus-visible{outline:3px solid white;outline-offset:4px}
 #join{margin:0 0 1.5rem;width:min(100%,22rem)}
 #exit{background:#ffdfdb;color:#631c19;font-size:14px;padding:8px 13px}
 #desk{flex:1;min-height:0;background:#03070c}
+#verify{display:block;color:var(--mint);font-size:clamp(34px,8vw,48px);font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:.18em;margin:12px auto}
+#telegram{display:inline-block;margin:1rem 0;color:var(--mint)}
+#clip,#images,#quality{background:#20364a;color:#def5ff;border:1px solid #ffffff24;padding:8px 12px;font:600 14px system-ui;border-radius:10px;text-decoration:none}
+#transfer{color:#f5fbff;background:#122536;border:1px solid #395568;border-radius:18px;padding:20px;max-width:min(94vw,480px)}
+#transfer::backdrop{background:#030912aa}
+#transfer textarea{border:1px solid #577287;border-radius:10px;background:#081624;color:white;width:100%;margin:12px auto;padding:10px;font:16px system-ui}
+#transfer button{font-size:14px;padding:10px;margin-bottom:6px}
+#transfer .secondary{background:#284156;color:#eff8ff}
+#transfer p{margin:8px 0;font-size:14px}
+#toast{position:fixed;bottom:15px;left:50%;transform:translateX(-50%);background:#123548;color:white;border:1px solid #496375;border-radius:12px;padding:8px 16px;z-index:5;pointer-events:none}
+header.live{padding:7px 12px;gap:8px;flex-wrap:wrap}
+@media(max-width:750px){header.live svg,header.live strong{display:none}header.live #state{margin-left:0;margin-right:auto}header.live #images{display:none}}
 [hidden]{display:none!important}
 @media(max-width:540px){header{gap:9px;padding:12px}#state{font-size:12px}header.live strong{display:none}.note{gap:7px;font-size:12px}}
 @media(max-height:560px){main{padding:1rem}.scene{display:none}}
@@ -32,7 +45,10 @@ button:focus-visible{outline:3px solid white;outline-offset:4px}
 <header>
 <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="10" fill="#83efd0"/><path d="M10 8v16m13-16-12 9m5-4 7 11" fill="none" stroke="#092934" stroke-width="3" stroke-linecap="round"/></svg>
 <strong>Карита</strong><span id="state" role="status">Гостевой вход</span>
-<span hidden id="clock"></span><button hidden id="exit">Выйти</button></header>
+<span hidden id="clock"></span>
+<a id="images" hidden target="_blank" rel="noopener noreferrer">Студия</a>
+<button id="quality" hidden>Быстро</button>
+<button id="clip" hidden>Буфер</button><button hidden id="exit">Выйти</button></header>
 <main>
 <svg class="scene" viewBox="0 0 300 154" fill="none" aria-hidden="true">
 <defs>
@@ -50,10 +66,19 @@ button:focus-visible{outline:3px solid white;outline-offset:4px}
 </svg>
 <h1 id="title">Общий рабочий стол</h1>
 <p id="info" aria-live="polite">Попросите владельца пригласить вас. Затем отправьте <code>/rdp</code> Карите в личном чате и откройте полученную ссылку.</p>
+<div hidden id="challenge"><output id="verify"></output><a id="telegram" target="_blank" rel="noopener noreferrer" hidden>Открыть Кариту в Telegram ↗</a></div>
 <button hidden id="join">Подключиться →</button>
 <div class="note" id="note">Общий экран <span>•</span> Время указано в Карите</div>
 </main>
 <div hidden id="desk"></div>
+<div role="status" id="toast" hidden></div>
+<dialog id="transfer" aria-labelledby="cliptitle">
+<strong id="cliptitle">Буфер обмена · текст</strong>
+<p>Скопируйте текст на столе и нажмите «С машины». Чтобы отправить текст, вставьте его в поле и нажмите «На машину».</p>
+<textarea rows="5" spellcheck="false" id="value" aria-label="Текст для переноса" placeholder="Текст до 256 КБ"></textarea>
+<button id="pull">С машины</button> <button id="push">На машину</button> <button id="copy" class="secondary">Копировать себе</button>
+<p id="status" role="status"></p><button id="back" class="secondary">Вернуться к столу</button>
+</dialog>
 <script type="module">
 const el=id=>document.getElementById(id)
 const personal=location.hash.startsWith('#desk/')
@@ -71,6 +96,75 @@ if(/^[a-f0-9]{48}$/.test(token)){
  el('join').hidden=false
 }
 const join=el('join')
+const dialog=el('transfer')
+let notice
+const toast=t=>{
+ el('toast').textContent=t
+ el('toast').hidden=false
+ clearTimeout(notice)
+ notice=setTimeout(()=>el('toast').hidden=true,3400)
+}
+function attachClipboard(rfb,sock,signal){
+ const value=el('value'), status=el('status')
+ let paste=false, shiftPaste=false, copyUntil=0, fetching=false, manual=false
+ const send=message=>{if(sock.readyState===1)sock.send('clip:'+message)}
+ const panel=(message='')=>{
+  if(!dialog.open)dialog.showModal()
+  status.textContent=message
+ }
+ const push=(text,immediate=false)=>{
+  if(!text||new TextEncoder().encode(text).length>262144||text.includes('\0'))return panel('Нужен текст до 256 КБ.')
+  paste=immediate
+  send(JSON.stringify(text))
+  status.textContent='Передаём…'
+ }
+ const pull=()=>{fetching=true;status.textContent='Читаем буфер…';send('null')}
+ const copy=async text=>{
+  if(!text)return panel('В буфере нет текста.')
+  try{await navigator.clipboard.writeText(text);toast('Скопировано на устройство');status.textContent='Скопировано на устройство'}
+  catch{panel('Выделенный текст можно скопировать через Ctrl+C.');value.value=text;value.focus();value.select()}
+ }
+ el('clip').hidden=false
+ el('clip').onclick=()=>panel()
+ el('pull').onclick=pull
+ el('copy').onclick=()=>copy(value.value)
+ el('push').onclick=()=>push(value.value)
+ el('back').onclick=()=>dialog.close()
+ dialog.onclose=()=>{value.value='';rfb.focus()}
+ sock.addEventListener('message',e=>{
+  if(typeof e.data!=='string'||!e.data.startsWith('clip:'))return
+  e.stopImmediatePropagation()
+  const msg=e.data.slice(5)
+  if(msg==='offline'){paste=fetching=false;toast('Буфер недоступен. Повторите попытку.');status.textContent='Не удалось подключить буфер.';return}
+  const text=JSON.parse(msg)
+  if(text===true){
+   if(paste){
+    rfb.sendKey(0xffe3,'ControlLeft',true)
+    if(shiftPaste)rfb.sendKey(0xffe1,'ShiftLeft',true)
+    rfb.sendKey(0x76,'KeyV')
+    if(shiftPaste)rfb.sendKey(0xffe1,'ShiftLeft',false)
+    rfb.sendKey(0xffe3,'ControlLeft',false)
+   }else{manual=true;toast('Текст на машине · Ctrl+V');status.textContent='Вернитесь к столу и нажмите Ctrl+V.'}
+   paste=false
+  }else if(fetching){fetching=false;value.value=text||'';status.textContent=text?'Нажмите «Копировать себе».':'На машине нет текста до 256 КБ.'}
+  else if(text && Date.now()<copyUntil && document.hasFocus()){copyUntil=0;copy(text)}
+ },{capture:true,signal})
+ send('watch')
+ window.addEventListener('keydown',async e=>{
+  if(dialog.open||!e.ctrlKey||e.altKey||e.metaKey||!el('desk').contains(e.target))return
+  if(e.code==='KeyC'||e.code==='KeyX')copyUntil=Date.now()+3200
+  if(e.code!=='KeyV')return
+  if(manual){manual=false;return}
+  e.stopImmediatePropagation()
+  e.preventDefault()
+  if(e.repeat||paste)return
+  shiftPaste=e.shiftKey
+  try{
+   const text=await navigator.clipboard.readText()
+   if(!signal.aborted)push(text,true)
+  }catch{if(!signal.aborted){panel('Браузер ограничил вставку. Вставьте текст сюда и нажмите «На машину».');value.focus()}}
+ },{capture:true,signal})
+}
 const show=(title,info,note)=>{
  el('title').textContent=title
  el('info').textContent=info
@@ -81,10 +175,23 @@ join.onclick=async()=>{
  el('state').textContent='Подключение'
  show('Открываем рабочий стол','Проверяем ссылку и ждём ответа машины. Оставьте страницу открытой.','Обычно это занимает несколько секунд')
  let interval,sock,finished=false,until=0,connected=false
- const timer=setTimeout(()=>end(1006),55000)
+ const active=new AbortController()
+ let timer=setTimeout(()=>end(1006),55000), verifyTimer
+ let bot="",kind=""
+ const clearChallenge=()=>{
+  clearInterval(verifyTimer)
+  el('verify').textContent=''
+  el('challenge').hidden=true
+  document.querySelector('.scene').hidden=false
+ }
  const end=code=>{
   if(finished)return
   finished=true
+  clearChallenge()
+  active.abort()
+  if(dialog.open)dialog.close()
+  el('value').value=''
+  el('images').hidden=el('clip').hidden=el('quality').hidden=true
   clearTimeout(timer)
   clearInterval(interval)
   if(sock)sock.close()
@@ -94,7 +201,10 @@ join.onclick=async()=>{
   el('desk').replaceChildren()
   el('state').textContent='Нет подключения'
   const next='Напишите /rdp Карите. Если срок доступа ещё действует, вы сможете войти снова.'
-  if(code===4001){
+  if(code===4004){
+   token=''
+   show('Вход не подтверждён','Запросите новую ссылку в Карите через /rdp. Отправляйте число только в личный чат бота.','Подтверждение действует до 90 секунд')
+  }else if(code===4001){
    token=''
    show('Нужна новая ссылка','Эта ссылка уже использована, заменена или просрочена. Получите новую через /rdp в личном чате с Каритой.','Используйте последнюю ссылку')
   }else if(code===4003 || code===1000 || (until&&until<=Date.now())){
@@ -126,6 +236,29 @@ join.onclick=async()=>{
    until=next
   },true)
   sock.onmessage=({data})=>{
+   if(typeof data==='string' && data.startsWith('verify:')){
+    const parts=data.split(':')
+    kind=parts[2];bot=parts[3]
+    let left=Number(parts[4])
+    clearTimeout(timer)
+    timer=setTimeout(()=>end(4004),(left+4)*1000)
+    el('state').textContent='Telegram'
+    document.querySelector('.scene').hidden=true
+    el('challenge').hidden=false
+    el('verify').textContent=parts[1]
+    const direct=kind==='invite'
+    el('telegram').hidden=direct||!bot
+    if(bot)el('telegram').href='https://t.me/'+bot
+    show('Подтвердите вход',direct?'Сообщите число владельцу ссылки. Владелец должен отправить его Карите в личном чате.':'Отправьте эти 6 цифр Карите в личном чате Telegram. Затем вернитесь сюда. Не сообщайте число другим людям.','')
+    const countdown=()=>el('note').textContent='Осталось '+Math.max(0,left--)+' с'
+    countdown();verifyTimer=setInterval(countdown,1000)
+    return
+   }
+   if(data==='verified'){
+    clearChallenge();clearTimeout(timer);timer=setTimeout(()=>end(1006),55000)
+    show('Открываем рабочий стол','Вход подтверждён. Дождитесь загрузки экрана.','Идёт подключение')
+    return
+   }
    if(!['view','control','desk1','desk2'].includes(data)){end();return}
    token=''
    sock.onmessage=null
@@ -135,6 +268,22 @@ join.onclick=async()=>{
     el('clock').hidden=el('desk').hidden=el('exit').hidden=false
     const rfb=new RFB(el('desk'),sock)
     rfb.scaleViewport=true
+    rfb.qualityLevel=5
+    rfb.compressionLevel=2
+    el('quality').textContent='Быстро'
+    el('quality').title='Сменить режим передачи изображения'
+    el('quality').hidden=false
+    el('quality').onclick=()=>{
+     const sharp=rfb.qualityLevel===5
+     rfb.qualityLevel=sharp?9:5
+     el('quality').textContent=sharp?'Чётко':'Быстро'
+     toast(sharp?'Выше качество изображения':'Меньше трафика')
+    }
+    if(kind!=='invite'&&bot){
+     el('images').hidden=false
+     el('images').href='https://t.me/'+bot+'?start=image'
+     el('images').textContent=kind==='owner'?'ChatGPT':'Студия'
+    }
     rfb.viewOnly=data==='view'
     el('state').dataset.mode=el('state').textContent=rfb.viewOnly?'Только просмотр':data==='control'?'Общий · управление':'Личный стол '+data.slice(-1)
 
@@ -148,7 +297,7 @@ join.onclick=async()=>{
     }
     tick()
     interval=setInterval(tick,1000)
-    rfb.addEventListener('connect',()=>{connected=true;clearTimeout(timer)})
+    rfb.addEventListener('connect',()=>{connected=true;clearTimeout(timer);if(!rfb.viewOnly)attachClipboard(rfb,sock,active.signal)})
     rfb.addEventListener('disconnect',()=>end(1006))
     el('exit').onclick=()=>{end(1000);rfb.disconnect()}
    }catch{end()}

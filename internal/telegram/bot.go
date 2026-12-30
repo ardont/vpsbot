@@ -279,6 +279,9 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		}
 		return
 	}
+	if !isGroup && b.verifyDesktopMessage(msg, text) {
+		return
+	}
 	// 1. Group Message Handling
 	if isGroup {
 		// Register group in store (defaults to safe admin_only mode if new)
@@ -673,7 +676,18 @@ func (b *Bot) handleMessage(msg *IncomingMessage) {
 		case "/models", "/deploy", "/rdp":
 			b.accessCommand(msg, cmd, args)
 			return
+		case "/gptimg":
+			if len(args) == 0 {
+				b.askGPTImage(msg.Chat.ID, userID)
+			} else if b.studioCanUse(userID) && !isGroup && msg.Chat.ID == userID {
+				b.runStudioImageGenerate(userID, userID, strings.Join(args, " "), studioModelOpenAI, msg.MessageID)
+			}
+			return
 		case "/start", "/menu":
+			if cmd == "/start" && len(args) == 1 && args[0] == "image" {
+				b.askGPTImage(msg.Chat.ID, userID)
+				return
+			}
 			b.syncRoleCommands(msg.Chat.ID, userID)
 			b.clearUserPending(userID)
 			if b.auth.IsAdmin(userID) {

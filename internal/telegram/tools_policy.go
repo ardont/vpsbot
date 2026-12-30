@@ -52,7 +52,7 @@ func (b *Bot) commandAllowed(msg *IncomingMessage, cmd string) bool {
 		}
 		b.sendText(msg.Chat.ID, "Управление пользователями доступно владельцу в личном чате.")
 		return false
-	case "/studio", "/img", "/image":
+	case "/studio", "/img", "/image", "/gptimg":
 		code = "st_home"
 	case "/pdf":
 		code = "st_pdf"

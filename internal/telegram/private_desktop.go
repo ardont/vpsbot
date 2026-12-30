@@ -28,8 +28,10 @@ func (g *desktopGrant) close() {
 	}
 }
 
+func isDesk(s string) bool { return s == "desk" || s == "desk1" || s == "desk2" }
+
 // Caller holds d.mu. Expired passes do not occupy seats.
-func (d *desktopAccess) freeSeat(id int64) int {
+func (d *desktopAccess) freeSeat(id int64, mode string) int {
 	used := [3]bool{}
 	for other, g := range d.grants {
 		if other != id && g.seat != 0 && time.Now().Before(g.until) {
@@ -37,7 +39,7 @@ func (d *desktopAccess) freeSeat(id int64) int {
 		}
 	}
 	for i := 1; i < len(used); i++ {
-		if !used[i] {
+		if !used[i] && (mode == "desk" || mode == fmt.Sprintf("desk%d", i)) {
 			return i
 		}
 	}

@@ -131,6 +131,7 @@ func TestSessionClockLive(t *testing.T) {
 	defer d.revoke(2)
 	ws.SetReadDeadline(time.Now().Add(35 * time.Second))
 	ws.WriteMessage(websocket.TextMessage, []byte(strings.Split(link, "#")[1]))
+	approveLogin(t, b, ws, 2)
 	_, mode, err := ws.ReadMessage()
 	if err != nil || string(mode) != "view" {
 		t.Fatal("mode", err)

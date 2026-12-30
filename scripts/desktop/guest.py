@@ -29,7 +29,7 @@ with open("guest-start.lock", "a") as lock:
                 break
         else:
             sys.exit("XFCE display unavailable")
-args = ["usr/bin/x11vnc", "-inetd", "-nopw", "-once", "-noremote", "-noclipboard", "-quiet"]
+args = ["usr/bin/x11vnc", "-inetd", "-nopw", "-once", "-noremote", "-noclipboard", "-wait", "12", "-defer", "12", "-quiet"]
 if mode == "view":
     args.append("-viewonly")
 client, server = socket.socketpair()

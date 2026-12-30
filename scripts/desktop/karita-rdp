@@ -58,7 +58,7 @@ def connect(log, progress):
         port = listener.getsockname()[1]
         args = ["xfreerdp3", f"/v:127.0.0.1:{port}", "/u:agent", "/from-stdin:force",
                 f"/cert:fingerprint:sha256:{fingerprint}", "/sec:nla", "/auth-pkg-list:!kerberos",
-                "/timeout:30000", "-clipboard", "/smart-sizing:1280x720", "/t:Karita RDP"]
+                "/timeout:30000", "-clipboard", "/network:wan", "/compression-level:2", "/smart-sizing:1280x720", "/t:Karita RDP"]
         client = sp.Popen(args, stdin=sp.PIPE, stdout=log, stderr=log)
         children = [client]
         try:
@@ -78,7 +78,7 @@ def connect(log, progress):
             bridge = sp.Popen(hop + ["clipboard"], stdin=sp.PIPE, stdout=sp.PIPE, stderr=log)
             children.append(bridge)
             helper = base / "karita-clipboard.py"
-            panel = sp.Popen([sys.executable, str(helper)], stdin=bridge.stdout, stdout=bridge.stdin, stderr=log)
+            panel = sp.Popen([sys.executable, str(helper), str(client.pid)], stdin=bridge.stdout, stdout=bridge.stdin, stderr=log)
             children.append(panel)
             bridge.stdout.close()
             bridge.stdin.close()
